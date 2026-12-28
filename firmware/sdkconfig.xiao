@@ -5,3 +5,6 @@ CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_VAULTKEY_LED_TYPE_GPIO=y
 CONFIG_VAULTKEY_LED_GPIO=48
+# User button on the Wio-SX1262 board (active low), easier to reach than the
+# XIAO's own BOOT button. BOOT is still what enters the ROM bootloader.
+CONFIG_VAULTKEY_BOOT_BUTTON_GPIO=21
