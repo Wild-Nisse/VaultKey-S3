@@ -101,8 +101,8 @@ menu "VaultKey-S3 Board & Security Configuration"
         help
             Mixes a secret held by the device into the keys made from the master password and
             the FIDO2 PIN, so a copy of the flash cannot be attacked on another computer.
-            Backups stay readable with the master password alone, so exporting and importing
-            then need that password.
+            Backups stay readable with the master password alone. A restored backup replaces the
+            vault once it is unlocked with its own password.
 
         config VAULTKEY_BINDING_NONE
             bool "No"

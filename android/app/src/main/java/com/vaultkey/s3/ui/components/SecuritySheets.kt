@@ -24,7 +24,6 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LockReset
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -592,62 +591,4 @@ fun FidoPinSheet(
             }
         }
     }
-}
-
-/** Asks for the master password that a backup is, or will be, encrypted with. */
-@Composable
-fun BackupPasswordDialog(
-    isImport: Boolean,
-    onSubmit: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    var password by remember { mutableStateOf("") }
-    var showPassword by remember { mutableStateOf(false) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (isImport) "Restore backup" else "Export backup") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    if (isImport) {
-                        "Enter the master password this backup was made with. " +
-                            "It replaces the vault and passkeys on the dongle."
-                    } else {
-                        "Enter your master password. Anyone with the file and this password can " +
-                            "read the backup, so use a long one."
-                    }
-                )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("Master password") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Password,
-                        imeAction = ImeAction.Done
-                    ),
-                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showPassword = !showPassword }, modifier = Modifier.size(48.dp)) {
-                            Icon(
-                                imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = if (showPassword) "Hide password" else "Show password"
-                            )
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("backup_password_input")
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = { onSubmit(password) },
-                enabled = password.isNotEmpty(),
-                modifier = Modifier.testTag("backup_password_submit_button")
-            ) { Text(if (isImport) "Restore" else "Export") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
-    )
 }

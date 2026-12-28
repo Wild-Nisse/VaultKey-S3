@@ -177,13 +177,7 @@ class VaultKeyProtocolTest {
         client1.autoType(newId, AutoTypeMode.USER_PASS_ENTER, requireTouch = true)
 
         // Export encrypted backup from Unit 1 and clone onto Unit 2
-        try {
-            client1.exportEncryptedVault("not the master password")
-            fail("Expected ERR_BAD_PASSWORD")
-        } catch (e: DongleProtocolException) {
-            assertEquals(StatusCode.ERR_BAD_PASSWORD, e.statusCode)
-        }
-        val (backupBlob, exportedSha256) = client1.exportEncryptedVault(MockDongleTransport.DEFAULT_DEBUG_PASSWORD)
+        val (backupBlob, exportedSha256) = client1.exportEncryptedVault()
         assertTrue(backupBlob.isNotEmpty())
         assertEquals(64, exportedSha256.length)
 
@@ -192,7 +186,7 @@ class VaultKeyProtocolTest {
         val hello2 = client2.connectAndHandshake()
         assertEquals(LockState.UNINITIALIZED, hello2.lockState)
         // Real firmware allows cold-cloning onto an uninitialized unit and locks it post-import
-        val importedSha256 = client2.importEncryptedVault(backupBlob, MockDongleTransport.DEFAULT_DEBUG_PASSWORD)
+        val importedSha256 = client2.importEncryptedVault(backupBlob)
         assertEquals(exportedSha256, importedSha256)
         assertEquals(LockState.LOCKED, client2.ping().parsedLockState)
         client2.unlock(MockDongleTransport.DEFAULT_DEBUG_PASSWORD)

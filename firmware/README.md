@@ -33,7 +33,7 @@ idf.py -B build/xiao -p <PORT> flash
 To enter the bootloader, hold the small `BOOT` button while plugging in USB. The partition table is unchanged, so the upper 4 MB of Flash stays unused.
 
 ### Hardened vault (`sdkconfig.secure`)
-Add it after the board file, for example `-D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.xiao_esp32s3;sdkconfig.secure"`. It ties the vault and the FIDO2 PIN to the device, asks for a PIN of at least 6 characters, and can erase the device after too many wrong master passwords (off by default).
+Add it after the board file, for example `-D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.xiao_esp32s3;sdkconfig.secure"`. It ties the vault and the FIDO2 PIN to the device, requires new PINs of at least 6 characters, and can erase the device after too many wrong master passwords (off by default).
 
 - **As shipped it gives no extra protection against a flash copy.** It uses a software secret stored in NVS, so everything can be tested without changing the chip. For real protection, use `CONFIG_VAULTKEY_BINDING_EFUSE=y` with a read-protected `HMAC_UP` eFuse key. The firmware never burns eFuses.
 - **The eFuse key alone does not stop someone who has the device.** They can load their own firmware and use the key to test passwords. That needs Secure Boot as well.

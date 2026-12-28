@@ -53,12 +53,6 @@ enum class AppTab(val label: String) {
     SETTINGS("Settings")
 }
 
-/** Which backup action is waiting for the master password. */
-sealed interface BackupPasswordRequest {
-    data object Export : BackupPasswordRequest
-    data class Import(val uri: Uri) : BackupPasswordRequest
-}
-
 data class BackupTransferState(
     val inProgress: Boolean = false,
     val isImport: Boolean = false,
@@ -102,7 +96,6 @@ data class VaultUiState(
     val backupState: BackupTransferState = BackupTransferState(),
     val isAutofillServiceEnabled: Boolean = false,
     val canUseBiometrics: Boolean = false,
-    val backupPasswordRequest: BackupPasswordRequest? = null,
     val pendingExportBytes: ByteArray? = null
 )
 
@@ -1247,19 +1240,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun requestBackupPassword(request: BackupPasswordRequest) {
-        _uiState.update { it.copy(backupPasswordRequest = request, errorBanner = null) }
-    }
-
-    fun cancelBackupPassword() {
-        _uiState.update { it.copy(backupPasswordRequest = null) }
-    }
-
-    fun prepareEncryptedExport(masterPassword: String, onReadyToSaveFile: () -> Unit) {
+    fun prepareEncryptedExport(onReadyToSaveFile: () -> Unit) {
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
-                    backupPasswordRequest = null,
                     backupState = BackupTransferState(
                         inProgress = true,
                         isImport = false,
@@ -1270,7 +1254,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             runCatching {
-                sessionManager.exportEncryptedVault(masterPassword) { progress ->
+                sessionManager.exportEncryptedVault { progress ->
                     _uiState.update {
                         it.copy(backupState = it.backupState.copy(progress = progress))
                     }
@@ -1290,16 +1274,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 onReadyToSaveFile()
             }.onFailure { err ->
-                val message = if (err is DongleProtocolException && err.statusCode == StatusCode.ERR_NOT_FOUND) {
-                    "Some passkeys are only protected by the FIDO2 PIN. Keep the vault unlocked, sign in " +
-                        "with a passkey once using the PIN, then try the backup again."
-                } else {
-                    formatProtocolError(err)
-                }
                 _uiState.update {
                     it.copy(
                         backupState = BackupTransferState(inProgress = false),
-                        errorBanner = message
+                        errorBanner = formatProtocolError(err)
                     )
                 }
             }
@@ -1334,11 +1312,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importEncryptedBackupFromUri(uri: Uri, masterPassword: String) {
+    fun importEncryptedBackupFromUri(uri: Uri) {
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
-                    backupPasswordRequest = null,
                     backupState = BackupTransferState(
                         inProgress = true,
                         isImport = true,
@@ -1360,7 +1337,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     )
                 }
-                sessionManager.importEncryptedVault(blob, masterPassword) { progress ->
+                sessionManager.importEncryptedVault(blob) { progress ->
                     _uiState.update {
                         it.copy(backupState = it.backupState.copy(progress = progress))
                     }
@@ -1375,7 +1352,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                             statusText = "SHA-256 verified & atomic vault swap complete",
                             lastVerifiedSha256 = sha256
                         ),
-                        statusBanner = "Backup restored. Unlock it with the backup's master password, then check the FIDO2 PIN in Settings."
+                        statusBanner = "Encrypted vault imported onto dongle"
                     )
                 }
             }.onFailure { err ->

@@ -63,7 +63,6 @@ import com.vaultkey.s3.data.ThemeMode
 import com.vaultkey.s3.ui.components.ChangeMasterPasswordSheet
 import com.vaultkey.s3.ui.components.ClipboardClearBanner
 import com.vaultkey.s3.ui.components.ConnectionStatusBadge
-import com.vaultkey.s3.ui.components.BackupPasswordDialog
 import com.vaultkey.s3.ui.components.FidoPinSheet
 import com.vaultkey.s3.ui.screens.ConnectScreen
 import com.vaultkey.s3.ui.screens.EntryEditorSheet
@@ -126,7 +125,7 @@ fun VaultKeyApp(
     ) { uri: Uri? ->
         viewModel.clearSystemPickerFlag()
         if (uri != null) {
-            viewModel.requestBackupPassword(BackupPasswordRequest.Import(uri))
+            viewModel.importEncryptedBackupFromUri(uri)
         }
     }
 
@@ -480,7 +479,11 @@ fun VaultKeyApp(
                                     backupState = uiState.backupState,
                                     isAutofillEnabled = uiState.isAutofillServiceEnabled,
                                     onExportBackupClick = {
-                                        viewModel.requestBackupPassword(BackupPasswordRequest.Export)
+                                        viewModel.prepareEncryptedExport {
+                                            viewModel.markLaunchingSystemPicker()
+                                            val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                                            exportDocumentLauncher.launch("vaultkey-s3-$stamp.vkbackup")
+                                        }
                                     },
                                     onImportBackupClick = {
                                         viewModel.markLaunchingSystemPicker()
@@ -526,24 +529,6 @@ fun VaultKeyApp(
                     onClearError = { viewModel.clearSecuritySheetError() },
                     onSubmit = { currentPw, newPw -> viewModel.changeMasterPassword(currentPw, newPw) },
                     onDismiss = { viewModel.closeChangePasswordSheet() }
-                )
-            }
-
-            uiState.backupPasswordRequest?.let { request ->
-                BackupPasswordDialog(
-                    isImport = request is BackupPasswordRequest.Import,
-                    onSubmit = { password ->
-                        when (request) {
-                            is BackupPasswordRequest.Import ->
-                                viewModel.importEncryptedBackupFromUri(request.uri, password)
-                            BackupPasswordRequest.Export -> viewModel.prepareEncryptedExport(password) {
-                                viewModel.markLaunchingSystemPicker()
-                                val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
-                                exportDocumentLauncher.launch("vaultkey-s3-$stamp.vkbackup")
-                            }
-                        }
-                    },
-                    onDismiss = { viewModel.cancelBackupPassword() }
                 )
             }
 

@@ -316,7 +316,8 @@ static size_t handle_get_info(uint8_t *rsp, size_t rsp_cap)
 
     bool pin_set = vk_fido_store_is_pin_set();
     /* Strictly ascending canonical integer keys: 0x01..0x0A, then 0x0D */
-    const bool has_min_pin = CONFIG_VAULTKEY_FIDO_MIN_PIN_LEN > 4; /* 4 is the default, so leave it out */
+    const uint8_t min_pin = vk_fido_store_advertised_min_pin_len();
+    const bool has_min_pin = min_pin > 4; /* 4 is the default, so leave it out */
     vk_cbor_enc_map(&e, has_min_pin ? 11 : 10);
 
     /* 0x01: versions */
@@ -378,7 +379,7 @@ static size_t handle_get_info(uint8_t *rsp, size_t rsp_cap)
     /* 0x0D: minPINLength */
     if (has_min_pin) {
         vk_cbor_enc_uint(&e, 0x0D);
-        vk_cbor_enc_uint(&e, CONFIG_VAULTKEY_FIDO_MIN_PIN_LEN);
+        vk_cbor_enc_uint(&e, min_pin);
     }
 
     if (e.overflow || 1 + e.len > rsp_cap) {

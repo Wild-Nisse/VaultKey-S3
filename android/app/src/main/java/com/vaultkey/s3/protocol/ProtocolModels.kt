@@ -249,11 +249,6 @@ data class AutoTypeRequest(
 )
 
 @JsonClass(generateAdapter = true)
-data class ExportBeginRequest(
-    @Json(name = "master_password") val masterPassword: String
-)
-
-@JsonClass(generateAdapter = true)
 data class ExportBeginResponse(
     @Json(name = "total_size") val totalSize: Int,
     @Json(name = "chunk_size") val chunkSize: Int = ProtocolConstants.BACKUP_DEFAULT_CHUNK_SIZE,
@@ -268,8 +263,7 @@ data class ExportChunkRequest(
 @JsonClass(generateAdapter = true)
 data class ImportBeginRequest(
     @Json(name = "total_size") val totalSize: Int,
-    @Json(name = "sha256") val sha256: String,
-    @Json(name = "master_password") val masterPassword: String
+    @Json(name = "sha256") val sha256: String
 )
 
 class DongleProtocolException(

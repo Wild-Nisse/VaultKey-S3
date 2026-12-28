@@ -42,7 +42,7 @@ typedef struct __attribute__((packed)) {
     uint8_t has_vek_wrap;
     uint8_t has_pin_wrap;
     uint8_t pin_bind;       /* vk_bind_kind_t; 0 in files older than binding means VK_BIND_NONE */
-    uint8_t reserved;
+    uint8_t pin_min_len;    /* Minimum length in force when the PIN was set; 0 means unknown */
     /* VEK-wrapped FIDO_KEY slot */
     uint8_t vek_nonce[VK_GCM_NONCE_LEN];
     uint8_t vek_wrapped_key[VK_FIDO_KEY_LEN];
@@ -361,6 +361,7 @@ static esp_err_t wrap_fido_with_pin_locked(const uint8_t pin_hash16[16],
     vk_crypto_random(s_meta.pin_salt, sizeof(s_meta.pin_salt));
     s_meta.pin_kdf_iters = VK_FIDO_PIN_KDF_ITERS;
     s_meta.pin_bind = VK_BIND_CURRENT;
+    s_meta.pin_min_len = CONFIG_VAULTKEY_FIDO_MIN_PIN_LEN;
     esp_err_t err = vk_bind_prepare();
     if (err == ESP_OK) {
         err = derive_pin_wrap_key(VK_BIND_CURRENT, pin_hash16, s_meta.pin_salt, s_meta.pin_kdf_iters,
@@ -784,6 +785,17 @@ bool vk_fido_store_pin_allowed(const uint8_t *pin, size_t len)
     return len <= 63 && chars >= CONFIG_VAULTKEY_FIDO_MIN_PIN_LEN;
 }
 
+uint8_t vk_fido_store_advertised_min_pin_len(void)
+{
+    uint8_t len = CONFIG_VAULTKEY_FIDO_MIN_PIN_LEN;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (s_meta_loaded && s_meta.has_pin_wrap && s_meta.pin_min_len < len) {
+        len = (s_meta.pin_min_len > 4) ? s_meta.pin_min_len : 4;
+    }
+    xSemaphoreGive(s_mutex);
+    return len;
+}
+
 int64_t vk_fido_store_get_boot_time_us(void)
 {
     return s_boot_time_us;
@@ -883,9 +895,11 @@ esp_err_t vk_fido_store_verify_pin_and_unlock_ex(const uint8_t pin_hash16[16], c
     nvs_save_u8(VK_NVS_KEY_PIN_RETRIES, s_pin_retries);
 
     if (pin_bind_kind_locked() < VK_BIND_CURRENT) {
-        /* On failure go back to the slot on flash, which still works */
-        if (wrap_fido_with_pin_locked(pin_hash16, progress_cb, progress_ctx) != ESP_OK ||
-            save_meta_locked() != ESP_OK) {
+        /* Same PIN, so keep what is known about its length. On failure go back to the slot on flash. */
+        const uint8_t min_len = s_meta.pin_min_len;
+        esp_err_t berr = wrap_fido_with_pin_locked(pin_hash16, progress_cb, progress_ctx);
+        s_meta.pin_min_len = min_len;
+        if (berr != ESP_OK || save_meta_locked() != ESP_OK) {
             ESP_LOGW(TAG, "Could not tie the PIN to this device; will retry on next use");
             load_meta_locked();
         }
@@ -1404,6 +1418,7 @@ static void strip_pin_slot(vk_fido_meta_file_t *meta)
 {
     meta->has_pin_wrap = 0;
     meta->pin_bind = 0;
+    meta->pin_min_len = 0;
     memset(meta->pin_salt, 0, sizeof(meta->pin_salt));
     meta->pin_kdf_iters = 0;
     memset(meta->pin_nonce, 0, sizeof(meta->pin_nonce));
