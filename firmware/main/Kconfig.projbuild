@@ -70,4 +70,17 @@ menu "VaultKey-S3 Board & Security Configuration"
         help
             Prefix used for BLE GAP/advertising name (e.g. VaultKey-XXXX).
 
+    config VAULTKEY_DUALBOOT
+        bool "Share the board with another firmware (dual boot)"
+        default n
+        help
+            Hold BOOT for 8 s and release to restart into the other OTA app slot.
+            Needs a partition table with two OTA slots and a "vk_nvs" partition.
+
+    config VAULTKEY_DUALBOOT_SELFTEST_SEC
+        int "Test only: switch firmware automatically after N seconds (0 = off)"
+        depends on VAULTKEY_DUALBOOT
+        range 0 600
+        default 0
+
 endmenu

@@ -14,11 +14,13 @@ idf_component_register(
         "src/vk_ble.c"
         "src/vk_ux.c"
         "src/vk_cmd_handler.c"
+        "src/vk_dualboot.c"
     INCLUDE_DIRS
         "."
         "include"
     PRIV_REQUIRES
         nvs_flash
+        app_update
         bt
         mbedtls
         driver

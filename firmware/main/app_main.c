@@ -3,7 +3,9 @@
 #include "vk_cmd_handler.h"
 #include "vk_crypto.h"
 #include "vk_ctaphid.h"
+#include "vk_dualboot.h"
 #include "vk_fido_store.h"
+#include "vk_nvs.h"
 #include "vk_storage.h"
 #include "vk_usb.h"
 #include "vk_ux.h"
@@ -42,10 +44,14 @@ static void on_boot_long_press_lock(void)
 
 void app_main(void)
 {
-    esp_err_t ret = nvs_flash_init();
+#ifdef CONFIG_VAULTKEY_DUALBOOT
+    /* The default "nvs" (BLE PHY data) is shared with the other firmware: never erase it here. */
+    ESP_ERROR_CHECK(nvs_flash_init());
+#endif
+    esp_err_t ret = nvs_flash_init_partition(VK_NVS_PARTITION);
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
+        ESP_ERROR_CHECK(nvs_flash_erase_partition(VK_NVS_PARTITION));
+        ret = nvs_flash_init_partition(VK_NVS_PARTITION);
     }
     ESP_ERROR_CHECK(ret);
     ESP_ERROR_CHECK(vk_crypto_init());
@@ -63,6 +69,10 @@ void app_main(void)
     ESP_ERROR_CHECK(vk_ctaphid_init());
     ESP_ERROR_CHECK(vk_usb_init(on_usb_rx, on_usb_conn));
     ESP_ERROR_CHECK(vk_ble_init(on_ble_rx, on_ble_conn));
+
+#ifdef CONFIG_VAULTKEY_DUALBOOT
+    vk_dualboot_start_selftest();
+#endif
 
     ESP_LOGI(TAG, "VaultKey-S3 v%u.%u.%u firmware ready (HID Kbd + Vendor Bulk + FIDO2 CTAP2, lock_state=%d)",
              (unsigned)VK_FW_VER_MAJOR, (unsigned)VK_FW_VER_MINOR, (unsigned)VK_FW_VER_PATCH,

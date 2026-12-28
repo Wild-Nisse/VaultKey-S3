@@ -1,4 +1,5 @@
 #include "vk_ux.h"
+#include "vk_dualboot.h"
 #include "vk_protocol.h"
 #include "board_config.h"
 
@@ -17,6 +18,7 @@ static const char *TAG = "vk_ux";
 
 #define TOUCH_EVT_BIT               BIT0
 #define LONG_PRESS_LOCK_MS          3000u
+#define LONG_PRESS_SWITCH_MS        8000u
 #define POLL_INTERVAL_MS            20u
 #define WINK_DURATION_US            600000LL
 
@@ -60,6 +62,9 @@ static void vk_ux_task(void *arg)
     uint32_t pressed_ms = 0;
     bool was_pressed = false;
     bool long_fired = false;
+#ifdef CONFIG_VAULTKEY_DUALBOOT
+    bool switch_armed = false;
+#endif
 
     while (1) {
         /* 1. Poll BOOT button (active-low) */
@@ -85,7 +90,21 @@ static void vk_ux_task(void *arg)
                     s_long_press_cb();
                 }
             }
+#ifdef CONFIG_VAULTKEY_DUALBOOT
+            if (!switch_armed && pressed_ms >= LONG_PRESS_SWITCH_MS) {
+                switch_armed = true;
+                vk_ux_wink();
+            }
+#endif
         } else {
+#ifdef CONFIG_VAULTKEY_DUALBOOT
+            /* Switch on release: BOOT is a strapping pin, and holding it low
+             * through the restart would enter the ROM bootloader. */
+            if (switch_armed) {
+                switch_armed = false;
+                vk_dualboot_switch();
+            }
+#endif
             was_pressed = false;
             pressed_ms = 0;
             long_fired = false;
@@ -204,7 +223,7 @@ esp_err_t vk_ux_init(vk_ux_long_press_cb_t on_long_press_lock)
     led_hw_set_gpio(false);
 #endif
 
-    BaseType_t ok = xTaskCreate(vk_ux_task, "vk_ux", 3072, NULL, 4, NULL);
+    BaseType_t ok = xTaskCreate(vk_ux_task, "vk_ux", 6144, NULL, 4, NULL);
     return (ok == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
 }
 

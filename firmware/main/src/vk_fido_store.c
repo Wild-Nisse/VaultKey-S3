@@ -8,7 +8,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "nvs.h"
+#include "vk_nvs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -187,7 +187,7 @@ static bool hex_to_bytes(const char *hex, uint8_t *out, size_t max_bytes, size_t
 static esp_err_t nvs_load_u8(const char *key, uint8_t def_val, uint8_t *out_val)
 {
     nvs_handle_t h;
-    esp_err_t err = nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
+    esp_err_t err = vk_nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) {
         *out_val = def_val;
         return err;
@@ -206,7 +206,7 @@ static esp_err_t nvs_load_u8(const char *key, uint8_t def_val, uint8_t *out_val)
 static esp_err_t nvs_save_u8(const char *key, uint8_t val)
 {
     nvs_handle_t h;
-    esp_err_t err = nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
+    esp_err_t err = vk_nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) {
         return err;
     }
@@ -221,7 +221,7 @@ static esp_err_t nvs_save_u8(const char *key, uint8_t val)
 static esp_err_t nvs_load_u32(const char *key, uint32_t def_val, uint32_t *out_val)
 {
     nvs_handle_t h;
-    esp_err_t err = nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
+    esp_err_t err = vk_nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) {
         *out_val = def_val;
         return err;
@@ -240,7 +240,7 @@ static esp_err_t nvs_load_u32(const char *key, uint32_t def_val, uint32_t *out_v
 static esp_err_t nvs_save_u32(const char *key, uint32_t val)
 {
     nvs_handle_t h;
-    esp_err_t err = nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
+    esp_err_t err = vk_nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) {
         return err;
     }

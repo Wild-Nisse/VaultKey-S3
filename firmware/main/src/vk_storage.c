@@ -12,7 +12,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "nvs.h"
+#include "vk_nvs.h"
 #include "nvs_flash.h"
 
 #include <ctype.h>
@@ -177,7 +177,7 @@ static uint32_t vk_delay_sec_for_fails(uint32_t fails)
 static esp_err_t vk_nvs_load_fail_count(uint32_t *out_count)
 {
     nvs_handle_t h;
-    esp_err_t err = nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
+    esp_err_t err = vk_nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) {
         return err;
     }
@@ -195,7 +195,7 @@ static esp_err_t vk_nvs_load_fail_count(uint32_t *out_count)
 static esp_err_t vk_nvs_save_fail_count(uint32_t count)
 {
     nvs_handle_t h;
-    esp_err_t err = nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
+    esp_err_t err = vk_nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) {
         return err;
     }
