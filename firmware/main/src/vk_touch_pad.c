@@ -5,6 +5,7 @@
 #include "driver/touch_sens.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 static const char *TAG = "vk_touch_pad";
 
@@ -12,15 +13,13 @@ static const char *TAG = "vk_touch_pad";
 #define PAD_CHANNEL         CONFIG_VAULTKEY_TOUCH_PAD_GPIO
 #define INIT_SCANS          5
 #define INIT_SCAN_TIMEOUT   200
+#define RELEARN_AFTER_US    10000000LL
 
 static touch_sensor_handle_t s_sens = NULL;
 static touch_channel_handle_t s_chan = NULL;
 static bool s_ready = false;
-
-static uint32_t threshold_for(uint32_t benchmark)
-{
-    return (uint32_t)(((uint64_t)benchmark * CONFIG_VAULTKEY_TOUCH_PAD_THRESHOLD_PERCENT) / 100u);
-}
+static uint32_t s_threshold = 0;
+static int64_t s_touched_since_us = 0;
 
 esp_err_t vk_touch_pad_init(void)
 {
@@ -49,14 +48,16 @@ esp_err_t vk_touch_pad_init(void)
     ESP_RETURN_ON_ERROR(touch_sensor_disable(s_sens), TAG, "disable");
     uint32_t benchmark[1] = {0};
     ESP_RETURN_ON_ERROR(touch_channel_read_data(s_chan, TOUCH_CHAN_DATA_TYPE_BENCHMARK, benchmark), TAG, "read");
-    chan_cfg.active_thresh[0] = threshold_for(benchmark[0]);
+    ESP_RETURN_ON_FALSE(benchmark[0] > 0, ESP_ERR_INVALID_STATE, TAG, "no reading");
+    s_threshold = (uint32_t)(((uint64_t)benchmark[0] * CONFIG_VAULTKEY_TOUCH_PAD_THRESHOLD_PERCENT) / 100u);
+    chan_cfg.active_thresh[0] = s_threshold;
     ESP_RETURN_ON_ERROR(touch_sensor_reconfig_channel(s_chan, &chan_cfg), TAG, "threshold");
 
     ESP_RETURN_ON_ERROR(touch_sensor_enable(s_sens), TAG, "enable");
     ESP_RETURN_ON_ERROR(touch_sensor_start_continuous_scanning(s_sens), TAG, "start");
     s_ready = true;
     ESP_LOGI(TAG, "Touch pad on GPIO %d: benchmark=%u threshold=+%u", PAD_CHANNEL,
-             (unsigned)benchmark[0], (unsigned)chan_cfg.active_thresh[0]);
+             (unsigned)benchmark[0], (unsigned)s_threshold);
     return ESP_OK;
 }
 
@@ -66,10 +67,24 @@ bool vk_touch_pad_is_touched(void)
     uint32_t benchmark[1] = {0};
     if (!s_ready ||
         touch_channel_read_data(s_chan, TOUCH_CHAN_DATA_TYPE_SMOOTH, smooth) != ESP_OK ||
-        touch_channel_read_data(s_chan, TOUCH_CHAN_DATA_TYPE_BENCHMARK, benchmark) != ESP_OK ||
-        benchmark[0] == 0) {
+        touch_channel_read_data(s_chan, TOUCH_CHAN_DATA_TYPE_BENCHMARK, benchmark) != ESP_OK) {
         return false;
     }
-    return smooth[0] > benchmark[0] + threshold_for(benchmark[0]);
+
+    int64_t now_us = esp_timer_get_time();
+    if (smooth[0] <= benchmark[0] + s_threshold) {
+        s_touched_since_us = 0;
+        return false;
+    }
+    if (s_touched_since_us == 0) {
+        s_touched_since_us = now_us;
+    } else if (now_us - s_touched_since_us >= RELEARN_AFTER_US) {
+        /* The hardware freezes the benchmark while the pad reads active, so a lasting shift
+         * (moved wire, squeezed case) would look like an endless touch. Relearn the level. */
+        const touch_chan_benchmark_config_t reset = { .do_reset = true };
+        touch_channel_config_benchmark(s_chan, &reset);
+        s_touched_since_us = 0;
+    }
+    return true;
 }
 #endif

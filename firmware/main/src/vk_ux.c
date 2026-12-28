@@ -20,7 +20,7 @@ static const char *TAG = "vk_ux";
 #define LONG_PRESS_LOCK_MS          3000u
 #define POLL_INTERVAL_MS            20u
 #define PAD_RELEASED_MS             100u
-#define PAD_TOUCHED_MS              250u
+#define PAD_TOUCHED_MS              100u
 #define WINK_DURATION_US            600000LL
 
 static volatile vk_led_state_t s_led_state = VK_LED_STATE_LOCKED;
@@ -105,11 +105,12 @@ static void vk_ux_task(void *arg)
 #ifdef CONFIG_VAULTKEY_TOUCH_PAD
         /* Touch pad: after a request arrives the pad must first read untouched, then be
          * held. A resting finger or a stuck pad therefore never approves anything. */
+        bool pad_touched = vk_touch_pad_is_touched();
         if (!s_touch_pending || pad_request != s_touch_request) {
             pad_request = s_touch_request;
             pad_released_ms = 0;
             pad_touched_ms = 0;
-        } else if (!vk_touch_pad_is_touched()) {
+        } else if (!pad_touched) {
             pad_released_ms += POLL_INTERVAL_MS;
             pad_touched_ms = 0;
         } else if (pad_released_ms >= PAD_RELEASED_MS) {

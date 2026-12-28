@@ -10,7 +10,8 @@ extern "C" {
 /* Optional capacitive pad used only to confirm a pending request (never to lock). */
 esp_err_t vk_touch_pad_init(void);
 
-/* Raw state: true while a finger is on the pad. False if the pad is unavailable. */
+/* True while a finger is on the pad; false if the pad is unavailable. Call it regularly
+ * from one task, so it can also recover from a lasting shift of the untouched level. */
 bool vk_touch_pad_is_touched(void);
 
 #ifdef __cplusplus
