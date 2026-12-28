@@ -315,8 +315,9 @@ static size_t handle_get_info(uint8_t *rsp, size_t rsp_cap)
     vk_cbor_enc_init(&e, buf, sizeof(buf));
 
     bool pin_set = vk_fido_store_is_pin_set();
-    /* Strictly ascending canonical integer keys: 0x01..0x0A */
-    vk_cbor_enc_map(&e, 10);
+    /* Strictly ascending canonical integer keys: 0x01..0x0A, then 0x0D */
+    const bool has_min_pin = CONFIG_VAULTKEY_FIDO_MIN_PIN_LEN > 4; /* 4 is the default, so leave it out */
+    vk_cbor_enc_map(&e, has_min_pin ? 11 : 10);
 
     /* 0x01: versions */
     vk_cbor_enc_uint(&e, 0x01);
@@ -373,6 +374,12 @@ static size_t handle_get_info(uint8_t *rsp, size_t rsp_cap)
     vk_cbor_enc_int(&e, -7);
     vk_cbor_enc_text(&e, "type");
     vk_cbor_enc_text(&e, "public-key");
+
+    /* 0x0D: minPINLength */
+    if (has_min_pin) {
+        vk_cbor_enc_uint(&e, 0x0D);
+        vk_cbor_enc_uint(&e, CONFIG_VAULTKEY_FIDO_MIN_PIN_LEN);
+    }
 
     if (e.overflow || 1 + e.len > rsp_cap) {
         return status_only(rsp, CTAP2_ERR_PROCESSING);
@@ -505,7 +512,7 @@ static size_t handle_client_pin(const uint8_t *params, size_t params_len,
         esp_err_t err = vk_crypto_aes256_cbc_decrypt_nopad(shared, zero_iv, new_pin_enc, new_pin_enc_len, pin_plain);
         vk_crypto_zeroize(shared, sizeof(shared));
         size_t pin_len = (err == ESP_OK) ? trim_pin_len(pin_plain, new_pin_enc_len) : 0;
-        if (err != ESP_OK || pin_len < 4 || pin_len > 63) {
+        if (err != ESP_OK || !vk_fido_store_pin_allowed(pin_plain, pin_len)) {
             vk_crypto_zeroize(pin_plain, sizeof(pin_plain));
             out_len = status_only(rsp, CTAP2_ERR_PIN_POLICY_VIOLATION);
             break;
@@ -563,7 +570,7 @@ static size_t handle_client_pin(const uint8_t *params, size_t params_len,
         esp_err_t e2 = vk_crypto_aes256_cbc_decrypt_nopad(shared, zero_iv, new_pin_enc, new_pin_enc_len, new_pin_plain);
         vk_crypto_zeroize(shared, sizeof(shared));
         size_t new_len = (e2 == ESP_OK) ? trim_pin_len(new_pin_plain, new_pin_enc_len) : 0;
-        if (e1 != ESP_OK || e2 != ESP_OK || new_len < 4 || new_len > 63) {
+        if (e1 != ESP_OK || e2 != ESP_OK || !vk_fido_store_pin_allowed(new_pin_plain, new_len)) {
             vk_crypto_zeroize(old_hash16, sizeof(old_hash16));
             vk_crypto_zeroize(new_pin_plain, sizeof(new_pin_plain));
             out_len = status_only(rsp, CTAP2_ERR_PIN_POLICY_VIOLATION);

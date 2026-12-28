@@ -214,6 +214,7 @@ data class FidoStatusResponse(
     @Json(name = "max_retries") val maxRetries: Int = 8,
     @Json(name = "blocked") val blocked: Boolean = false,
     @Json(name = "passkey_count") val passkeyCount: Int = 0,
+    @Json(name = "min_pin_len") val minPinLength: Int = 4,
     @Json(name = "last_trace") val lastTrace: List<String> = emptyList()
 ) {
     val isBlocked: Boolean
@@ -248,6 +249,11 @@ data class AutoTypeRequest(
 )
 
 @JsonClass(generateAdapter = true)
+data class ExportBeginRequest(
+    @Json(name = "master_password") val masterPassword: String
+)
+
+@JsonClass(generateAdapter = true)
 data class ExportBeginResponse(
     @Json(name = "total_size") val totalSize: Int,
     @Json(name = "chunk_size") val chunkSize: Int = ProtocolConstants.BACKUP_DEFAULT_CHUNK_SIZE,
@@ -262,7 +268,8 @@ data class ExportChunkRequest(
 @JsonClass(generateAdapter = true)
 data class ImportBeginRequest(
     @Json(name = "total_size") val totalSize: Int,
-    @Json(name = "sha256") val sha256: String
+    @Json(name = "sha256") val sha256: String,
+    @Json(name = "master_password") val masterPassword: String
 )
 
 class DongleProtocolException(

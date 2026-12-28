@@ -383,16 +383,16 @@ class VaultSessionManager(
         }
     }
 
-    suspend fun exportEncryptedVault(onProgress: (Float) -> Unit): Pair<ByteArray, String> {
+    suspend fun exportEncryptedVault(masterPassword: String, onProgress: (Float) -> Unit): Pair<ByteArray, String> {
         val client = requireClient()
         resetAutoLockTimer()
-        return client.exportEncryptedVault(onProgress)
+        return client.exportEncryptedVault(masterPassword, onProgress)
     }
 
-    suspend fun importEncryptedVault(blob: ByteArray, onProgress: (Float) -> Unit): String {
+    suspend fun importEncryptedVault(blob: ByteArray, masterPassword: String, onProgress: (Float) -> Unit): String {
         val client = requireClient()
         resetAutoLockTimer()
-        val sha256 = client.importEncryptedVault(blob, onProgress = onProgress)
+        val sha256 = client.importEncryptedVault(blob, masterPassword, onProgress = onProgress)
         // Real ESP32-S3 firmware locks the device & zeroizes VEK after atomic vault swap.
         val postState = runCatching { client.ping().parsedLockState }.getOrDefault(LockState.LOCKED)
         if (postState == LockState.UNLOCKED) {

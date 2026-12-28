@@ -695,9 +695,15 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
     case VK_CMD_EXPORT_BEGIN: {
         uint32_t total_size = 0;
         char sha_hex[65] = {0};
-        vk_status_t st = vk_storage_export_begin(transport, &total_size, sha_hex);
+        cJSON *jmaster = cJSON_GetObjectItem(req, "master_password");
+        uint32_t retry_after = 0;
+        vk_status_t st = vk_storage_export_begin(transport, cJSON_IsString(jmaster) ? jmaster->valuestring : NULL,
+                                                 &total_size, sha_hex, &retry_after);
         if (st != VK_STATUS_OK) {
-            vk_send_json_rsp(transport, true, opcode, st, NULL);
+            cJSON *rsp = cJSON_CreateObject();
+            cJSON_AddNumberToObject(rsp, "retry_after_sec", (double)retry_after);
+            vk_send_cjson_rsp(transport, true, opcode, st, rsp);
+            cJSON_Delete(rsp);
             break;
         }
         cJSON *rsp = cJSON_CreateObject();
@@ -738,11 +744,13 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
     case VK_CMD_IMPORT_BEGIN: {
         cJSON *jsize = cJSON_GetObjectItem(req, "total_size");
         cJSON *jsha = cJSON_GetObjectItem(req, "sha256");
+        cJSON *jmaster = cJSON_GetObjectItem(req, "master_password");
         if (!cJSON_IsNumber(jsize) || !cJSON_IsString(jsha)) {
             vk_send_json_rsp(transport, true, opcode, VK_STATUS_ERR_BAD_FORMAT, NULL);
             break;
         }
-        vk_status_t st = vk_storage_import_begin(transport, (uint32_t)jsize->valuedouble, jsha->valuestring);
+        vk_status_t st = vk_storage_import_begin(transport, (uint32_t)jsize->valuedouble, jsha->valuestring,
+                                                 cJSON_IsString(jmaster) ? jmaster->valuestring : NULL);
         vk_send_json_rsp(transport, true, opcode, st, "{}");
         break;
     }
@@ -845,6 +853,7 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
         cJSON_AddNumberToObject(rsp, "retries_remaining", (double)retries);
         cJSON_AddNumberToObject(rsp, "max_retries", (double)max_retries);
         cJSON_AddBoolToObject(rsp, "blocked", retries == 0u);
+        cJSON_AddNumberToObject(rsp, "min_pin_len", CONFIG_VAULTKEY_FIDO_MIN_PIN_LEN);
         uint32_t pk_count = vk_storage_is_unlocked_for(transport) ? vk_fido_store_get_passkey_count() : 0u;
         cJSON_AddNumberToObject(rsp, "passkey_count", (double)pk_count);
         cJSON *trace_arr = cJSON_CreateArray();
@@ -908,7 +917,7 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
             break;
         }
         size_t new_len = strlen(jnew->valuestring);
-        if (new_len < 4 || new_len > 63) {
+        if (!vk_fido_store_pin_allowed((const uint8_t *)jnew->valuestring, new_len)) {
             vk_send_json_rsp(transport, true, opcode, VK_STATUS_ERR_BAD_FORMAT, NULL);
             break;
         }

@@ -95,4 +95,44 @@ menu "VaultKey-S3 Board & Security Configuration"
         help
             Prefix used for BLE GAP/advertising name (e.g. VaultKey-XXXX).
 
+    choice VAULTKEY_BINDING
+        prompt "Tie the vault to this device"
+        default VAULTKEY_BINDING_NONE
+        help
+            Mixes a secret held by the device into the keys made from the master password and
+            the FIDO2 PIN, so a copy of the flash cannot be attacked on another computer.
+            Backups stay readable with the master password alone, so exporting and importing
+            then need that password.
+
+        config VAULTKEY_BINDING_NONE
+            bool "No"
+        config VAULTKEY_BINDING_SOFTWARE
+            bool "Software secret (development only)"
+            help
+                Keeps the secret in NVS. Works like the eFuse option without changing the chip,
+                but gives no protection: a flash copy includes the secret.
+        config VAULTKEY_BINDING_EFUSE
+            bool "eFuse secret (HMAC peripheral)"
+            help
+                Uses a read-protected eFuse key with purpose HMAC_UP. The firmware never burns
+                it. Until the key exists, creating or opening a vault fails.
+    endchoice
+
+    config VAULTKEY_FIDO_MIN_PIN_LEN
+        int "Shortest FIDO2 PIN accepted for new PINs (characters)"
+        range 4 63
+        default 4
+        help
+            Applies when a PIN is set, changed or recovered. Existing PINs keep working.
+
+    config VAULTKEY_WIPE_AFTER_FAILS
+        int "Erase everything after this many wrong master passwords over USB (0 = never)"
+        range 0 100
+        default 0
+        help
+            Counts wrong passwords in a row over USB, across restarts. Bluetooth never triggers
+            the erase, because anyone nearby could; instead, after this many wrong passwords in
+            a row in total, unlocking over Bluetooth is refused until an unlock over USB succeeds.
+            Only turn this on if you keep backups.
+
 endmenu

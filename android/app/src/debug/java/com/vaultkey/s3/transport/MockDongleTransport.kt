@@ -6,6 +6,7 @@ import com.vaultkey.s3.protocol.AutoTypeRequest
 import com.vaultkey.s3.protocol.ChangeMasterPasswordRequest
 import com.vaultkey.s3.protocol.EntryIdRequest
 import com.vaultkey.s3.protocol.ErrorRetryBody
+import com.vaultkey.s3.protocol.ExportBeginRequest
 import com.vaultkey.s3.protocol.ExportBeginResponse
 import com.vaultkey.s3.protocol.ExportChunkRequest
 import com.vaultkey.s3.protocol.FidoStatusResponse
@@ -313,7 +314,7 @@ class MockDongleTransport(
             Opcode.CMD_DELETE_ENTRY -> handleDeleteEntry(frame.seq, body)
             Opcode.CMD_GET_TOTP -> handleGetTotp(frame.seq, body)
             Opcode.CMD_AUTO_TYPE -> handleAutoType(frame.seq, body)
-            Opcode.CMD_EXPORT_BEGIN -> handleExportBegin(frame.seq)
+            Opcode.CMD_EXPORT_BEGIN -> handleExportBegin(frame.seq, body)
             Opcode.CMD_EXPORT_CHUNK -> handleExportChunk(frame.seq, body)
             Opcode.CMD_IMPORT_BEGIN -> handleImportBegin(frame.seq, body)
             Opcode.CMD_IMPORT_CHUNK -> handleImportChunk(frame.seq, body)
@@ -658,9 +659,14 @@ class MockDongleTransport(
         emitResponse(seq, Opcode.CMD_AUTO_TYPE.code, StatusCode.OK)
     }
 
-    private suspend fun handleExportBegin(seq: UByte) {
+    private suspend fun handleExportBegin(seq: UByte, body: ByteArray) {
         if (lockState != LockState.UNLOCKED) {
             emitResponse(seq, Opcode.CMD_EXPORT_BEGIN.code, StatusCode.ERR_LOCKED)
+            return
+        }
+        val req = runCatching { ProtocolJson.fromJsonBytes<ExportBeginRequest>(body) }.getOrNull()
+        if (req?.masterPassword != masterPassword) {
+            emitResponse(seq, Opcode.CMD_EXPORT_BEGIN.code, StatusCode.ERR_BAD_PASSWORD)
             return
         }
         // Build deterministic simulated encrypted vault snapshot blob

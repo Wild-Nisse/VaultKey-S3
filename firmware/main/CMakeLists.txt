@@ -3,6 +3,7 @@ idf_component_register(
         "app_main.c"
         "src/vk_x25519.c"
         "src/vk_crypto.c"
+        "src/vk_bind.c"
         "src/vk_storage.c"
         "src/vk_totp.c"
         "src/vk_hid_keyboard.c"
@@ -20,6 +21,9 @@ idf_component_register(
         "include"
     PRIV_REQUIRES
         nvs_flash
+        efuse
+        esp_partition
+        esp_security
         bt
         mbedtls
         driver

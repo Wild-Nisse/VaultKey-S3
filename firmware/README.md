@@ -32,6 +32,15 @@ idf.py -B build/xiao -p <PORT> flash
 ```
 To enter the bootloader, hold the small `BOOT` button while plugging in USB. The partition table is unchanged, so the upper 4 MB of Flash stays unused.
 
+### Hardened vault (`sdkconfig.secure`)
+Add it after the board file, for example `-D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.xiao_esp32s3;sdkconfig.secure"`. It ties the vault and the FIDO2 PIN to the device, asks for a PIN of at least 6 characters, and can erase the device after too many wrong master passwords (off by default).
+
+- **As shipped it gives no extra protection against a flash copy.** It uses a software secret stored in NVS, so everything can be tested without changing the chip. For real protection, use `CONFIG_VAULTKEY_BINDING_EFUSE=y` with a read-protected `HMAC_UP` eFuse key. The firmware never burns eFuses.
+- **The eFuse key alone does not stop someone who has the device.** They can load their own firmware and use the key to test passwords. That needs Secure Boot as well.
+- **Start with a fresh vault after moving to the eFuse key.** Erase the `vault` and `nvs` partitions first: flash can still hold old copies that open with the password alone. Changing the password or PIN does not help against those copies.
+- **Erasing `nvs` makes a software-bound vault unreadable.** Only a backup brings it back.
+- Try counters live in flash. Someone who can rewrite the flash chip directly can put them back, so use a long master password and PIN.
+
 ## Security & USB Composite Summary
 - **Session Tunnel:** Constant-time RFC 7748 `X25519` + `HKDF-SHA256` (`"VaultKey-Session-v1"`) + `AES-256-GCM` with monotonic directional nonces (`direction_prefix (4B LE) || msg_counter (8B LE)`).
 - **Vault at Rest:** Hardware-midstate `PBKDF2-HMAC-SHA256` (100,000 iterations) wraps a random 256-bit `VEK` in internal SRAM (zeroized on lock, timeout, disconnect, or 3 s `BOOT` hold). Up to 256 encrypted logins and 64 discoverable Passkeys.

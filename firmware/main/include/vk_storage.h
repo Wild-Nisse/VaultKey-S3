@@ -89,9 +89,18 @@ vk_status_t vk_storage_get_autotype_strings(vk_transport_id_t transport, uint32_
                                             char *out_pass, size_t pass_len,
                                             bool *out_has_totp);
 
-vk_status_t vk_storage_export_begin(vk_transport_id_t transport, uint32_t *out_total_size, char out_sha256_hex[65]);
+/*
+ * password may be NULL only without device binding. With one, the backup gets a header made from the
+ * password alone and leaves the FIDO2 PIN out. VK_STATUS_ERR_NOT_FOUND: passkeys exist that only the
+ * PIN can open, so use the PIN once with the vault unlocked first.
+ */
+vk_status_t vk_storage_export_begin(vk_transport_id_t transport, const char *password,
+                                    uint32_t *out_total_size, char out_sha256_hex[65],
+                                    uint32_t *out_retry_after_sec);
 vk_status_t vk_storage_export_chunk(vk_transport_id_t transport, uint32_t offset, uint8_t *out_buf, size_t max_len, size_t *out_len);
-vk_status_t vk_storage_import_begin(vk_transport_id_t transport, uint32_t total_size, const char *sha256_hex);
+/* password is the backup's. It may be NULL only without device binding. */
+vk_status_t vk_storage_import_begin(vk_transport_id_t transport, uint32_t total_size, const char *sha256_hex,
+                                    const char *password);
 vk_status_t vk_storage_import_chunk(vk_transport_id_t transport, uint32_t offset, const uint8_t *data, size_t data_len, bool *out_completed);
 
 #ifdef __cplusplus

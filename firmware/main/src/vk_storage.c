@@ -1,4 +1,5 @@
 #include "vk_storage.h"
+#include "vk_bind.h"
 #include "vk_crypto.h"
 #include "vk_fido_store.h"
 #include "vk_totp.h"
@@ -9,12 +10,15 @@
 #include "esp_heap_caps.h"
 #include "esp_littlefs.h"
 #include "esp_log.h"
+#include "esp_partition.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
+#include <assert.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,15 +37,19 @@ static const char *TAG = "vk_storage";
 
 #define VK_NVS_NS               "vk_sec"
 #define VK_NVS_KEY_FAIL_CNT     "fail_cnt"
+#define VK_NVS_KEY_USB_FAILS    "usb_fails"
+#define VK_NVS_KEY_WIPE         "wipe"
 
 #define VK_HDR_MAGIC            "VKVH"
 #define VK_ENT_MAGIC            "VKVE"
 #define VK_BAK_MAGIC            "VKBK"
-#define VK_FORMAT_VERSION       1u
+#define VK_FORMAT_VERSION       1u  /* Entries and backup container */
+#define VK_WIPE_AFTER_FAILS     ((uint32_t)CONFIG_VAULTKEY_WIPE_AFTER_FAILS)
+#define VK_WIPE_RESTART_US      500000ULL
 
 typedef struct __attribute__((packed)) {
     uint8_t magic[4];
-    uint32_t version;
+    uint32_t version;       /* vk_bind_kind_t. Authenticated, and always VK_BIND_NONE in a backup */
     uint32_t kdf_iterations;
     uint8_t salt[VK_SALT_LEN];
     uint8_t nonce[VK_GCM_NONCE_LEN];
@@ -79,6 +87,8 @@ static int s_export_owner = -1;
 static int s_import_owner = -1;
 static uint32_t s_entry_count = 0;
 static uint32_t s_fail_count = 0;
+static uint32_t s_usb_fails = 0;
+static bool s_wiping = false;
 static int64_t s_blocked_until_us = 0;
 
 static SemaphoreHandle_t s_mutex = NULL;
@@ -92,6 +102,7 @@ static uint8_t *s_import_buf = NULL;
 static uint32_t s_import_total_size = 0;
 static uint32_t s_import_received = 0;
 static uint8_t s_import_expected_sha256[32];
+static char *s_import_password = NULL;
 
 static void *vk_alloc_staging(size_t size)
 {
@@ -140,6 +151,11 @@ static void vk_free_import_buf(void)
         free(s_import_buf);
         s_import_buf = NULL;
     }
+    if (s_import_password) {
+        vk_crypto_zeroize(s_import_password, strlen(s_import_password));
+        free(s_import_password);
+        s_import_password = NULL;
+    }
     s_import_total_size = 0;
     s_import_received = 0;
     s_import_owner = -1;
@@ -160,6 +176,12 @@ static void vk_lock_all_locked(void)
     }
 }
 
+static bool vk_wipe_limit_reached(uint32_t fails)
+{
+    const uint32_t limit = VK_WIPE_AFTER_FAILS;
+    return limit > 0 && fails >= limit;
+}
+
 static uint32_t vk_delay_sec_for_fails(uint32_t fails)
 {
     if (fails <= 3) {
@@ -174,7 +196,7 @@ static uint32_t vk_delay_sec_for_fails(uint32_t fails)
     return 60;
 }
 
-static esp_err_t vk_nvs_load_fail_count(uint32_t *out_count)
+static esp_err_t vk_nvs_load_u32(const char *key, uint32_t *out_val)
 {
     nvs_handle_t h;
     esp_err_t err = nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
@@ -182,29 +204,42 @@ static esp_err_t vk_nvs_load_fail_count(uint32_t *out_count)
         return err;
     }
     uint32_t val = 0;
-    err = nvs_get_u32(h, VK_NVS_KEY_FAIL_CNT, &val);
+    err = nvs_get_u32(h, key, &val);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
         val = 0;
         err = ESP_OK;
     }
     nvs_close(h);
-    *out_count = val;
+    *out_val = val;
     return err;
 }
 
-static esp_err_t vk_nvs_save_fail_count(uint32_t count)
+static esp_err_t vk_nvs_save_u32(const char *key, uint32_t val)
 {
     nvs_handle_t h;
     esp_err_t err = nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) {
         return err;
     }
-    err = nvs_set_u32(h, VK_NVS_KEY_FAIL_CNT, count);
+    err = nvs_set_u32(h, key, val);
     if (err == ESP_OK) {
         err = nvs_commit(h);
     }
     nvs_close(h);
     return err;
+}
+
+static esp_err_t vk_nvs_save_fail_count(uint32_t count)
+{
+    return vk_nvs_save_u32(VK_NVS_KEY_FAIL_CNT, count);
+}
+
+static void vk_clear_usb_fails_locked(void)
+{
+    if (s_usb_fails != 0) {
+        s_usb_fails = 0;
+        vk_nvs_save_u32(VK_NVS_KEY_USB_FAILS, 0);
+    }
 }
 
 static bool vk_file_exists(const char *path)
@@ -299,10 +334,93 @@ static esp_err_t vk_load_header(vk_vault_header_t *out_hdr)
     if (n != sizeof(*out_hdr)) {
         return ESP_ERR_INVALID_SIZE;
     }
-    if (memcmp(out_hdr->magic, VK_HDR_MAGIC, 4) != 0 || out_hdr->version != VK_FORMAT_VERSION) {
+    if (memcmp(out_hdr->magic, VK_HDR_MAGIC, 4) != 0 ||
+        out_hdr->version < VK_BIND_NONE || out_hdr->version > VK_BIND_EFUSE) {
         return ESP_ERR_INVALID_RESPONSE;
     }
     return ESP_OK;
+}
+
+static esp_err_t vk_derive_kek(const vk_vault_header_t *hdr, const char *password, uint8_t out_kek[32])
+{
+    esp_err_t err = vk_crypto_pbkdf2_sha256(password, strlen(password), hdr->salt, sizeof(hdr->salt),
+                                            hdr->kdf_iterations, out_kek, 32);
+    if (err == ESP_OK) {
+        err = vk_bind_apply((vk_bind_kind_t)hdr->version, VK_BIND_LABEL_VAULT, out_kek);
+    }
+    return err;
+}
+
+/* ESP_ERR_NOT_FOUND means this device lacks the secret the header is tied to, not a wrong password */
+static esp_err_t vk_open_header(const vk_vault_header_t *hdr, const char *password, uint8_t out_vek[VK_VEK_LEN])
+{
+    uint8_t kek[32];
+    esp_err_t err = vk_derive_kek(hdr, password, kek);
+    if (err == ESP_OK) {
+        err = vk_crypto_gcm_decrypt(kek, hdr->nonce, (const uint8_t *)hdr, 12,
+                                    hdr->wrapped_vek, VK_VEK_LEN, hdr->gcm_tag, out_vek);
+    }
+    vk_crypto_zeroize(kek, sizeof(kek));
+    if (err != ESP_OK) {
+        vk_crypto_zeroize(out_vek, VK_VEK_LEN);
+    }
+    return err;
+}
+
+/* Wraps a VEK under a password with a fresh salt and nonce */
+static esp_err_t vk_seal_header(vk_bind_kind_t kind, const char *password, const uint8_t vek[VK_VEK_LEN],
+                                vk_vault_header_t *out_hdr)
+{
+    memset(out_hdr, 0, sizeof(*out_hdr));
+    memcpy(out_hdr->magic, VK_HDR_MAGIC, 4);
+    out_hdr->version = (uint32_t)kind;
+    out_hdr->kdf_iterations = VK_KDF_ITERATIONS;
+    vk_crypto_random(out_hdr->salt, sizeof(out_hdr->salt));
+    vk_crypto_random(out_hdr->nonce, sizeof(out_hdr->nonce));
+
+    uint8_t kek[32];
+    esp_err_t err = vk_derive_kek(out_hdr, password, kek);
+    if (err == ESP_OK) {
+        err = vk_crypto_gcm_encrypt(kek, out_hdr->nonce, (const uint8_t *)out_hdr, 12,
+                                    vek, VK_VEK_LEN, out_hdr->wrapped_vek, out_hdr->gcm_tag);
+    }
+    vk_crypto_zeroize(kek, sizeof(kek));
+    return err;
+}
+
+/* Seals with this build's binding and replaces the header on flash */
+static esp_err_t vk_store_vault_header(const char *password, const uint8_t vek[VK_VEK_LEN])
+{
+    vk_vault_header_t hdr;
+    esp_err_t err = vk_bind_prepare();
+    if (err == ESP_OK) {
+        err = vk_seal_header(VK_BIND_CURRENT, password, vek, &hdr);
+    }
+    if (err == ESP_OK) {
+        err = vk_write_file_atomic(VK_HDR_TMP_PATH, VK_HDR_PATH, (const uint8_t *)&hdr, sizeof(hdr));
+    }
+    return err;
+}
+
+/* True if the encrypted entries belong to this VEK */
+static bool vk_entries_match_vek(const uint8_t *ent, size_t ent_len, const uint8_t vek[VK_VEK_LEN])
+{
+    vk_entries_prefix_t pfx;
+    memcpy(&pfx, ent, sizeof(pfx));
+    if (memcmp(pfx.magic, VK_ENT_MAGIC, 4) != 0 || pfx.version != VK_FORMAT_VERSION ||
+        pfx.cipher_len != ent_len - sizeof(pfx) - VK_GCM_TAG_LEN) {
+        return false;
+    }
+    uint8_t *plain = vk_alloc_staging(pfx.cipher_len + 1);
+    if (!plain) {
+        return false;
+    }
+    const uint8_t *cipher = ent + sizeof(pfx);
+    esp_err_t err = vk_crypto_gcm_decrypt(vek, pfx.nonce, ent, 12, cipher, pfx.cipher_len,
+                                          cipher + pfx.cipher_len, plain);
+    vk_crypto_zeroize(plain, pfx.cipher_len + 1);
+    free(plain);
+    return err == ESP_OK;
 }
 
 static esp_err_t vk_load_entries_locked(vk_entry_full_t **out_arr, size_t *out_count, uint32_t *out_next_id)
@@ -502,6 +620,47 @@ static void vk_free_entries_array(vk_entry_full_t *arr, size_t count)
     }
 }
 
+static void vk_restart_cb(void *arg)
+{
+    (void)arg;
+    esp_restart();
+}
+
+/*
+ * The erase itself runs at the next start, before anything opens the vault. The flag is saved
+ * first and goes last, so cutting the power only postpones it.
+ */
+static void vk_start_wipe_locked(void)
+{
+    ESP_LOGE(TAG, "Too many wrong master passwords over USB; erasing the device");
+    s_wiping = true;
+    vk_lock_all_locked();
+    if (vk_nvs_save_u32(VK_NVS_KEY_WIPE, 1) != ESP_OK) {
+        ESP_LOGE(TAG, "Could not save the wipe flag");
+    }
+    /* Leave time for the reply to go out */
+    esp_timer_create_args_t args = {
+        .callback = vk_restart_cb,
+        .name = "vk_wipe",
+    };
+    esp_timer_handle_t timer = NULL;
+    if (esp_timer_create(&args, &timer) != ESP_OK || esp_timer_start_once(timer, VK_WIPE_RESTART_US) != ESP_OK) {
+        esp_restart();
+    }
+}
+
+static void vk_finish_wipe(void)
+{
+    ESP_LOGW(TAG, "Erasing the vault, passkeys and settings");
+    const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY,
+                                                           VK_LFS_PART_LABEL);
+    assert(part);
+    ESP_ERROR_CHECK(esp_partition_erase_range(part, 0, part->size));
+    ESP_ERROR_CHECK(nvs_flash_deinit());
+    ESP_ERROR_CHECK(nvs_flash_erase());
+    ESP_ERROR_CHECK(nvs_flash_init());
+}
+
 esp_err_t vk_storage_init(void)
 {
     s_mutex = xSemaphoreCreateMutex();
@@ -514,6 +673,13 @@ esp_err_t vk_storage_init(void)
         .name = "vk_autolock",
     };
     ESP_ERROR_CHECK(esp_timer_create(&timer_args, &s_autolock_timer));
+
+    uint32_t wipe = 0;
+    ESP_ERROR_CHECK(vk_nvs_load_u32(VK_NVS_KEY_WIPE, &wipe));
+    if (wipe != 0) {
+        vk_finish_wipe();
+    }
+    ESP_ERROR_CHECK(vk_nvs_load_u32(VK_NVS_KEY_USB_FAILS, &s_usb_fails));
 
     esp_vfs_littlefs_conf_t lfs_conf = {
         .base_path = VK_LFS_MOUNT_PATH,
@@ -528,7 +694,7 @@ esp_err_t vk_storage_init(void)
         ESP_LOGI(TAG, "LittleFS mounted: total=%u bytes, used=%u bytes", (unsigned)total, (unsigned)used);
     }
 
-    ESP_ERROR_CHECK(vk_nvs_load_fail_count(&s_fail_count));
+    ESP_ERROR_CHECK(vk_nvs_load_u32(VK_NVS_KEY_FAIL_CNT, &s_fail_count));
     uint32_t boot_delay = vk_delay_sec_for_fails(s_fail_count);
     if (boot_delay > 0) {
         s_blocked_until_us = esp_timer_get_time() + (int64_t)boot_delay * 1000000LL;
@@ -621,44 +787,8 @@ vk_status_t vk_storage_init_vault(vk_transport_id_t transport, const char *passw
         return VK_STATUS_ERR_BAD_FORMAT;
     }
 
-    vk_vault_header_t hdr = {0};
-    memcpy(hdr.magic, VK_HDR_MAGIC, 4);
-    hdr.version = VK_FORMAT_VERSION;
-    hdr.kdf_iterations = VK_KDF_ITERATIONS;
-    vk_crypto_random(hdr.salt, sizeof(hdr.salt));
-    vk_crypto_random(hdr.nonce, sizeof(hdr.nonce));
-
-    uint8_t kek[32];
-    int64_t kdf_start_us = esp_timer_get_time();
-    esp_err_t err = vk_crypto_pbkdf2_sha256(
-        password, strlen(password),
-        hdr.salt, sizeof(hdr.salt),
-        hdr.kdf_iterations,
-        kek, sizeof(kek)
-    );
-    ESP_LOGI(TAG, "Init PBKDF2-HMAC-SHA256 (%u iters) completed in %lld ms",
-             (unsigned)hdr.kdf_iterations,
-             (long long)((esp_timer_get_time() - kdf_start_us) / 1000LL));
-    if (err != ESP_OK) {
-        vk_crypto_zeroize(kek, sizeof(kek));
-        xSemaphoreGive(s_mutex);
-        return VK_STATUS_ERR_STORAGE;
-    }
-
     vk_crypto_random(s_vek, sizeof(s_vek));
-    err = vk_crypto_gcm_encrypt(
-        kek, hdr.nonce,
-        (const uint8_t *)hdr.magic, 12,
-        s_vek, sizeof(s_vek),
-        hdr.wrapped_vek, hdr.gcm_tag
-    );
-    vk_crypto_zeroize(kek, sizeof(kek));
-
-    if (err == ESP_OK) {
-        err = vk_write_file_atomic(VK_HDR_TMP_PATH, VK_HDR_PATH, (const uint8_t *)&hdr, sizeof(hdr));
-    }
-    vk_crypto_zeroize(&hdr, sizeof(hdr));
-
+    esp_err_t err = vk_store_vault_header(password, s_vek);
     if (err == ESP_OK) {
         err = vk_save_entries_locked(NULL, 0, 1);
     }
@@ -673,6 +803,7 @@ vk_status_t vk_storage_init_vault(vk_transport_id_t transport, const char *passw
     s_fail_count = 0;
     s_blocked_until_us = 0;
     vk_nvs_save_fail_count(0);
+    vk_clear_usb_fails_locked();
     memset(s_session_unlocked, 0, sizeof(s_session_unlocked));
     s_session_unlocked[transport] = true;
     s_lock_state = VK_LOCK_STATE_UNLOCKED;
@@ -694,7 +825,7 @@ vk_status_t vk_storage_unlock(vk_transport_id_t transport, const char *password,
 
     int64_t unlock_start_us = esp_timer_get_time();
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    if (s_lock_state == VK_LOCK_STATE_UNINIT) {
+    if (s_lock_state == VK_LOCK_STATE_UNINIT || s_wiping) {
         xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_BAD_FORMAT;
     }
@@ -704,6 +835,15 @@ vk_status_t vk_storage_unlock(vk_transport_id_t transport, const char *password,
         uint32_t rem = (uint32_t)((s_blocked_until_us - now_us + 999999LL) / 1000000LL);
         if (out_retry_after_sec) {
             *out_retry_after_sec = rem;
+        }
+        xSemaphoreGive(s_mutex);
+        return VK_STATUS_ERR_RATE_LIMIT;
+    }
+
+    if (transport == VK_TRANSPORT_BLE && vk_wipe_limit_reached(s_fail_count)) {
+        ESP_LOGW(TAG, "Bluetooth unlock refused until an unlock over USB succeeds");
+        if (out_retry_after_sec) {
+            *out_retry_after_sec = vk_delay_sec_for_fails(UINT32_MAX);
         }
         xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_RATE_LIMIT;
@@ -724,29 +864,34 @@ vk_status_t vk_storage_unlock(vk_transport_id_t transport, const char *password,
         return VK_STATUS_ERR_STORAGE;
     }
 
-    uint8_t kek[32];
+    const bool counts_to_wipe = VK_WIPE_AFTER_FAILS > 0 && transport == VK_TRANSPORT_USB;
+    if (counts_to_wipe) {
+        s_usb_fails++;
+        if (vk_nvs_save_u32(VK_NVS_KEY_USB_FAILS, s_usb_fails) != ESP_OK) {
+            xSemaphoreGive(s_mutex);
+            return VK_STATUS_ERR_STORAGE;
+        }
+    }
+
     uint8_t candidate_vek[VK_VEK_LEN];
     int64_t kdf_start_us = esp_timer_get_time();
-    esp_err_t err = vk_crypto_pbkdf2_sha256(
-        password, strlen(password),
-        hdr.salt, sizeof(hdr.salt),
-        hdr.kdf_iterations,
-        kek, sizeof(kek)
-    );
+    esp_err_t err = vk_open_header(&hdr, password, candidate_vek);
     int64_t kdf_ms = (esp_timer_get_time() - kdf_start_us) / 1000LL;
     uint32_t kdf_iters = hdr.kdf_iterations;
-    if (err == ESP_OK) {
-        err = vk_crypto_gcm_decrypt(
-            kek, hdr.nonce,
-            (const uint8_t *)hdr.magic, 12,
-            hdr.wrapped_vek, sizeof(hdr.wrapped_vek),
-            hdr.gcm_tag,
-            candidate_vek
-        );
-    }
-    vk_crypto_zeroize(kek, sizeof(kek));
+    uint32_t hdr_version = hdr.version;
     vk_crypto_zeroize(&hdr, sizeof(hdr));
 
+    if (err == ESP_ERR_NOT_FOUND) {
+        /* The device secret is missing, so no password can work: do not count this as a wrong one */
+        s_fail_count--;
+        vk_nvs_save_fail_count(s_fail_count);
+        if (counts_to_wipe) {
+            s_usb_fails--;
+            vk_nvs_save_u32(VK_NVS_KEY_USB_FAILS, s_usb_fails);
+        }
+        xSemaphoreGive(s_mutex);
+        return VK_STATUS_ERR_STORAGE;
+    }
     if (err != ESP_OK) {
         vk_crypto_zeroize(candidate_vek, sizeof(candidate_vek));
         uint32_t delay = vk_delay_sec_for_fails(s_fail_count);
@@ -756,6 +901,9 @@ vk_status_t vk_storage_unlock(vk_transport_id_t transport, const char *password,
         }
         ESP_LOGW(TAG, "Unlock failed (transport=%d, kdf=%lld ms, fails=%u, delay=%us)",
                  (int)transport, (long long)kdf_ms, (unsigned)s_fail_count, (unsigned)delay);
+        if (counts_to_wipe && vk_wipe_limit_reached(s_usb_fails)) {
+            vk_start_wipe_locked();
+        }
         xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_BAD_PASS;
     }
@@ -766,6 +914,13 @@ vk_status_t vk_storage_unlock(vk_transport_id_t transport, const char *password,
     s_fail_count = 0;
     s_blocked_until_us = 0;
     vk_nvs_save_fail_count(0);
+    vk_clear_usb_fails_locked();
+    if (hdr_version < VK_BIND_CURRENT) {
+        /* The old header still works if this fails, so carry on and try again next time */
+        esp_err_t berr = vk_store_vault_header(password, s_vek);
+        ESP_LOGI(TAG, "Vault binding %u -> %d: %s", (unsigned)hdr_version, (int)VK_BIND_CURRENT,
+                 (berr == ESP_OK) ? "done" : "failed");
+    }
     s_session_unlocked[transport] = true;
     s_lock_state = VK_LOCK_STATE_UNLOCKED;
     vk_fido_store_on_vault_unlocked(s_vek);
@@ -841,24 +996,8 @@ vk_status_t vk_storage_change_master_password(vk_transport_id_t transport,
         return VK_STATUS_ERR_STORAGE;
     }
 
-    uint8_t old_kek[32];
     uint8_t check_vek[VK_VEK_LEN];
-    esp_err_t err = vk_crypto_pbkdf2_sha256(
-        current_password, strlen(current_password),
-        hdr.salt, sizeof(hdr.salt),
-        hdr.kdf_iterations,
-        old_kek, sizeof(old_kek)
-    );
-    if (err == ESP_OK) {
-        err = vk_crypto_gcm_decrypt(
-            old_kek, hdr.nonce,
-            (const uint8_t *)hdr.magic, 12,
-            hdr.wrapped_vek, sizeof(hdr.wrapped_vek),
-            hdr.gcm_tag,
-            check_vek
-        );
-    }
-    vk_crypto_zeroize(old_kek, sizeof(old_kek));
+    esp_err_t err = vk_open_header(&hdr, current_password, check_vek);
     vk_crypto_zeroize(&hdr, sizeof(hdr));
 
     if (err != ESP_OK || !vk_crypto_ct_equal(check_vek, s_vek, VK_VEK_LEN)) {
@@ -876,35 +1015,7 @@ vk_status_t vk_storage_change_master_password(vk_transport_id_t transport,
     vk_crypto_zeroize(check_vek, sizeof(check_vek));
 
     /* Re-wrap existing in-RAM VEK with a fresh random 16-byte salt & nonce (entries/passkeys untouched) */
-    vk_vault_header_t new_hdr = {0};
-    memcpy(new_hdr.magic, VK_HDR_MAGIC, 4);
-    new_hdr.version = VK_FORMAT_VERSION;
-    new_hdr.kdf_iterations = VK_KDF_ITERATIONS;
-    vk_crypto_random(new_hdr.salt, sizeof(new_hdr.salt));
-    vk_crypto_random(new_hdr.nonce, sizeof(new_hdr.nonce));
-
-    uint8_t new_kek[32];
-    err = vk_crypto_pbkdf2_sha256(
-        new_password, strlen(new_password),
-        new_hdr.salt, sizeof(new_hdr.salt),
-        new_hdr.kdf_iterations,
-        new_kek, sizeof(new_kek)
-    );
-    if (err == ESP_OK) {
-        err = vk_crypto_gcm_encrypt(
-            new_kek, new_hdr.nonce,
-            (const uint8_t *)new_hdr.magic, 12,
-            s_vek, sizeof(s_vek),
-            new_hdr.wrapped_vek, new_hdr.gcm_tag
-        );
-    }
-    vk_crypto_zeroize(new_kek, sizeof(new_kek));
-
-    if (err == ESP_OK) {
-        err = vk_write_file_atomic(VK_HDR_TMP_PATH, VK_HDR_PATH, (const uint8_t *)&new_hdr, sizeof(new_hdr));
-    }
-    vk_crypto_zeroize(&new_hdr, sizeof(new_hdr));
-
+    err = vk_store_vault_header(new_password, s_vek);
     if (err != ESP_OK) {
         xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_STORAGE;
@@ -919,9 +1030,9 @@ vk_status_t vk_storage_change_master_password(vk_transport_id_t transport,
     return VK_STATUS_OK;
 }
 
-vk_status_t vk_storage_verify_master_password(vk_transport_id_t transport,
-                                              const char *password,
-                                              uint32_t *out_retry_after_sec)
+static vk_status_t vk_verify_master_password_locked(vk_transport_id_t transport,
+                                                    const char *password,
+                                                    uint32_t *out_retry_after_sec)
 {
     if (out_retry_after_sec) {
         *out_retry_after_sec = 0;
@@ -930,9 +1041,7 @@ vk_status_t vk_storage_verify_master_password(vk_transport_id_t transport,
         return VK_STATUS_ERR_BAD_FORMAT;
     }
 
-    xSemaphoreTake(s_mutex, portMAX_DELAY);
     if (!vk_session_has_access_locked(transport)) {
-        xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_LOCKED;
     }
 
@@ -942,13 +1051,11 @@ vk_status_t vk_storage_verify_master_password(vk_transport_id_t transport,
         if (out_retry_after_sec) {
             *out_retry_after_sec = rem;
         }
-        xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_RATE_LIMIT;
     }
 
     vk_vault_header_t hdr;
     if (vk_load_header(&hdr) != ESP_OK) {
-        xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_STORAGE;
     }
 
@@ -957,28 +1064,11 @@ vk_status_t vk_storage_verify_master_password(vk_transport_id_t transport,
     s_fail_count = next_fail;
     if (vk_nvs_save_fail_count(next_fail) != ESP_OK) {
         vk_crypto_zeroize(&hdr, sizeof(hdr));
-        xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_STORAGE;
     }
 
-    uint8_t kek[32];
     uint8_t check_vek[VK_VEK_LEN];
-    esp_err_t err = vk_crypto_pbkdf2_sha256(
-        password, strlen(password),
-        hdr.salt, sizeof(hdr.salt),
-        hdr.kdf_iterations,
-        kek, sizeof(kek)
-    );
-    if (err == ESP_OK) {
-        err = vk_crypto_gcm_decrypt(
-            kek, hdr.nonce,
-            (const uint8_t *)hdr.magic, 12,
-            hdr.wrapped_vek, sizeof(hdr.wrapped_vek),
-            hdr.gcm_tag,
-            check_vek
-        );
-    }
-    vk_crypto_zeroize(kek, sizeof(kek));
+    esp_err_t err = vk_open_header(&hdr, password, check_vek);
     vk_crypto_zeroize(&hdr, sizeof(hdr));
 
     if (err != ESP_OK || !vk_crypto_ct_equal(check_vek, s_vek, VK_VEK_LEN)) {
@@ -990,7 +1080,6 @@ vk_status_t vk_storage_verify_master_password(vk_transport_id_t transport,
         }
         ESP_LOGW(TAG, "Master password verify denied (fails=%u, delay=%us)",
                  (unsigned)s_fail_count, (unsigned)delay);
-        xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_BAD_PASS;
     }
 
@@ -999,8 +1088,17 @@ vk_status_t vk_storage_verify_master_password(vk_transport_id_t transport,
     s_blocked_until_us = 0;
     vk_nvs_save_fail_count(0);
     vk_reset_autolock_timer_locked();
-    xSemaphoreGive(s_mutex);
     return VK_STATUS_OK;
+}
+
+vk_status_t vk_storage_verify_master_password(vk_transport_id_t transport,
+                                              const char *password,
+                                              uint32_t *out_retry_after_sec)
+{
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    vk_status_t st = vk_verify_master_password_locked(transport, password, out_retry_after_sec);
+    xSemaphoreGive(s_mutex);
+    return st;
 }
 
 void vk_storage_lock(void)
@@ -1324,8 +1422,11 @@ vk_status_t vk_storage_get_autotype_strings(vk_transport_id_t transport, uint32_
     return status;
 }
 
-vk_status_t vk_storage_export_begin(vk_transport_id_t transport, uint32_t *out_total_size, char out_sha256_hex[65])
+vk_status_t vk_storage_export_begin(vk_transport_id_t transport, const char *password,
+                                    uint32_t *out_total_size, char out_sha256_hex[65],
+                                    uint32_t *out_retry_after_sec)
 {
+    *out_retry_after_sec = 0;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     if (!vk_session_has_access_locked(transport)) {
         xSemaphoreGive(s_mutex);
@@ -1333,6 +1434,24 @@ vk_status_t vk_storage_export_begin(vk_transport_id_t transport, uint32_t *out_t
     }
 
     vk_free_export_buf();
+
+    /* A backup must open on any device, so it needs its own header, made from the password alone */
+    if (!password && VK_BIND_CURRENT != VK_BIND_NONE) {
+        xSemaphoreGive(s_mutex);
+        return VK_STATUS_ERR_BAD_FORMAT;
+    }
+    vk_vault_header_t backup_hdr;
+    if (password) {
+        vk_status_t st = vk_verify_master_password_locked(transport, password, out_retry_after_sec);
+        if (st != VK_STATUS_OK) {
+            xSemaphoreGive(s_mutex);
+            return st;
+        }
+        if (vk_seal_header(VK_BIND_NONE, password, s_vek, &backup_hdr) != ESP_OK) {
+            xSemaphoreGive(s_mutex);
+            return VK_STATUS_ERR_STORAGE;
+        }
+    }
 
     uint8_t *hdr = NULL, *ent = NULL;
     size_t hdr_len = 0, ent_len = 0;
@@ -1344,9 +1463,26 @@ vk_status_t vk_storage_export_begin(vk_transport_id_t transport, uint32_t *out_t
         return VK_STATUS_ERR_STORAGE;
     }
 
+    if (password) {
+        if (hdr_len != sizeof(backup_hdr)) {
+            free(hdr);
+            free(ent);
+            xSemaphoreGive(s_mutex);
+            return VK_STATUS_ERR_STORAGE;
+        }
+        memcpy(hdr, &backup_hdr, sizeof(backup_hdr));
+    }
+
     uint8_t *fmeta = NULL, *fpk = NULL;
     size_t fmeta_len = 0, fpk_len = 0;
-    vk_fido_store_read_backup_blobs(&fmeta, &fmeta_len, &fpk, &fpk_len);
+    if (vk_fido_store_read_backup_blobs(password != NULL, &fmeta, &fmeta_len, &fpk, &fpk_len) != ESP_OK) {
+        /* Passkeys still locked by the PIN alone: the PIN must be used once with the vault unlocked */
+        ESP_LOGW(TAG, "Backup refused: passkeys are not linked to the vault yet");
+        free(hdr);
+        free(ent);
+        xSemaphoreGive(s_mutex);
+        return VK_STATUS_ERR_NOT_FOUND;
+    }
 
     /*
      * Snapshot format:
@@ -1467,8 +1603,12 @@ static bool vk_parse_hex_sha256(const char *hex, uint8_t out[32])
     return true;
 }
 
-vk_status_t vk_storage_import_begin(vk_transport_id_t transport, uint32_t total_size, const char *sha256_hex)
+vk_status_t vk_storage_import_begin(vk_transport_id_t transport, uint32_t total_size, const char *sha256_hex,
+                                    const char *password)
 {
+    if (!password && VK_BIND_CURRENT != VK_BIND_NONE) {
+        return VK_STATUS_ERR_BAD_FORMAT;
+    }
     uint8_t expected[32];
     if (!vk_is_valid_transport(transport) ||
         total_size < 16 + sizeof(vk_vault_header_t) || total_size > VK_MAX_BACKUP_SIZE ||
@@ -1488,6 +1628,16 @@ vk_status_t vk_storage_import_begin(vk_transport_id_t transport, uint32_t total_
     if (!s_import_buf) {
         xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_STORAGE;
+    }
+
+    if (password) {
+        s_import_password = heap_caps_malloc(strlen(password) + 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!s_import_password) {
+            vk_free_import_buf();
+            xSemaphoreGive(s_mutex);
+            return VK_STATUS_ERR_STORAGE;
+        }
+        strcpy(s_import_password, password);
     }
 
     s_import_total_size = total_size;
@@ -1591,13 +1741,44 @@ vk_status_t vk_storage_import_chunk(vk_transport_id_t transport, uint32_t offset
         fpk_ptr = (fpk_len > 0) ? (s_import_buf + pos) : NULL;
     }
 
-    if (memcmp(hdr_ptr, VK_HDR_MAGIC, 4) != 0 || memcmp(ent_ptr, VK_ENT_MAGIC, 4) != 0) {
+    if (memcmp(hdr_ptr, VK_HDR_MAGIC, 4) != 0 || memcmp(ent_ptr, VK_ENT_MAGIC, 4) != 0 ||
+        ((fmeta_ptr || fpk_ptr) && !vk_fido_store_backup_valid(fmeta_ptr, fmeta_len, fpk_ptr, fpk_len))) {
         vk_free_import_buf();
         xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_BAD_FORMAT;
     }
 
-    if (vk_write_file_atomic(VK_HDR_TMP_PATH, VK_HDR_PATH, hdr_ptr, hdr_len) != ESP_OK ||
+    /* A backup is never tied to a device. Refuse a header copied from another device's flash. */
+    vk_vault_header_t hdr;
+    memcpy(&hdr, hdr_ptr, sizeof(hdr));
+    if (hdr.version != VK_BIND_NONE) {
+        vk_free_import_buf();
+        xSemaphoreGive(s_mutex);
+        return VK_STATUS_ERR_BAD_FORMAT;
+    }
+
+    /* With a password, check that it opens the backup before replacing anything */
+    esp_err_t hdr_err;
+    if (s_import_password) {
+        uint8_t vek[VK_VEK_LEN];
+        if (vk_open_header(&hdr, s_import_password, vek) != ESP_OK) {
+            vk_free_import_buf();
+            xSemaphoreGive(s_mutex);
+            return VK_STATUS_ERR_BAD_PASS;
+        }
+        if (!vk_entries_match_vek(ent_ptr, ent_len, vek)) {
+            vk_crypto_zeroize(vek, sizeof(vek));
+            vk_free_import_buf();
+            xSemaphoreGive(s_mutex);
+            return VK_STATUS_ERR_BAD_FORMAT;
+        }
+        hdr_err = vk_store_vault_header(s_import_password, vek);
+        vk_crypto_zeroize(vek, sizeof(vek));
+    } else {
+        hdr_err = vk_write_file_atomic(VK_HDR_TMP_PATH, VK_HDR_PATH, hdr_ptr, hdr_len);
+    }
+
+    if (hdr_err != ESP_OK ||
         vk_write_file_atomic(VK_ENT_TMP_PATH, VK_ENT_PATH, ent_ptr, ent_len) != ESP_OK) {
         vk_free_import_buf();
         xSemaphoreGive(s_mutex);
@@ -1616,6 +1797,7 @@ vk_status_t vk_storage_import_chunk(vk_transport_id_t transport, uint32_t offset
     s_fail_count = 0;
     s_blocked_until_us = 0;
     vk_nvs_save_fail_count(0);
+    vk_clear_usb_fails_locked();
     vk_lock_all_locked();
     s_lock_state = VK_LOCK_STATE_LOCKED;
 

@@ -344,8 +344,15 @@ class DongleClient(
      * Executes PROTOCOL.md CMD_EXPORT_BEGIN (0x50) + sequential CMD_EXPORT_CHUNK (0x51),
      * verifying the SHA-256 digest before returning the encrypted snapshot bytes.
      */
-    suspend fun exportEncryptedVault(onProgress: (Float) -> Unit = {}): Pair<ByteArray, String> {
-        val (_, beginBody) = sendCommandRaw(opcode = Opcode.CMD_EXPORT_BEGIN, body = ByteArray(0))
+    suspend fun exportEncryptedVault(
+        masterPassword: String,
+        onProgress: (Float) -> Unit = {}
+    ): Pair<ByteArray, String> {
+        val (_, beginBody) = sendCommandRaw(
+            opcode = Opcode.CMD_EXPORT_BEGIN,
+            body = ProtocolJson.toJsonBytes(ExportBeginRequest(masterPassword)),
+            timeoutMs = DUAL_KDF_TIMEOUT_MS
+        )
         val meta = ProtocolJson.fromJsonBytes<ExportBeginResponse>(beginBody)
         if (meta.totalSize <= 0) {
             throw DongleProtocolException(StatusCode.ERR_INVALID_FORMAT, message = "Empty vault export snapshot")
@@ -379,10 +386,12 @@ class DongleClient(
 
     /**
      * Executes PROTOCOL.md CMD_IMPORT_BEGIN (0x52) + sequential CMD_IMPORT_CHUNK (0x53)
-     * with binary `[offset (4B LE)] || [raw_bytes]` chunks.
+     * with binary `[offset (4B LE)] || [raw_bytes]` chunks. [masterPassword] is the backup's own;
+     * firmware that ties the vault to the device checks it before replacing anything.
      */
     suspend fun importEncryptedVault(
         encryptedBlob: ByteArray,
+        masterPassword: String,
         chunkSize: Int = ProtocolConstants.BACKUP_DEFAULT_CHUNK_SIZE,
         onProgress: (Float) -> Unit = {}
     ): String {
@@ -390,7 +399,7 @@ class DongleClient(
         val sha256 = sha256Hex(encryptedBlob)
         sendCommandRaw(
             opcode = Opcode.CMD_IMPORT_BEGIN,
-            body = ProtocolJson.toJsonBytes(ImportBeginRequest(encryptedBlob.size, sha256))
+            body = ProtocolJson.toJsonBytes(ImportBeginRequest(encryptedBlob.size, sha256, masterPassword))
         )
 
         var offset = 0
@@ -404,7 +413,7 @@ class DongleClient(
             sendCommandRaw(
                 opcode = Opcode.CMD_IMPORT_CHUNK,
                 body = chunkPayload,
-                timeoutMs = KDF_TIMEOUT_MS
+                timeoutMs = DUAL_KDF_TIMEOUT_MS
             )
             offset = end
             onProgress((offset.toFloat() / encryptedBlob.size.toFloat()).coerceIn(0f, 1f))

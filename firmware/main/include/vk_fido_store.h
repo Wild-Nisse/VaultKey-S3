@@ -72,6 +72,9 @@ bool vk_fido_store_has_meta(void);
 uint32_t vk_fido_store_get_passkey_count(void);
 int64_t vk_fido_store_get_boot_time_us(void);
 
+/* Length rules for a new PIN */
+bool vk_fido_store_pin_allowed(const uint8_t *pin, size_t len);
+
 /* PIN management (CTAP2 PIN Protocol v1) */
 typedef void (*vk_fido_progress_cb_t)(void *ctx);
 
@@ -120,8 +123,10 @@ vk_status_t vk_fido_store_delete_by_id(uint32_t id);
 esp_err_t vk_fido_store_reset(void);
 
 /* Encrypted backup helpers (reads/writes raw encrypted blobs verbatim) */
-esp_err_t vk_fido_store_read_backup_blobs(uint8_t **out_meta, size_t *out_meta_len,
+/* drop_pin leaves the PIN slot out. ESP_ERR_INVALID_STATE: only the PIN can open the passkeys. */
+esp_err_t vk_fido_store_read_backup_blobs(bool drop_pin, uint8_t **out_meta, size_t *out_meta_len,
                                           uint8_t **out_pk, size_t *out_pk_len);
+bool vk_fido_store_backup_valid(const uint8_t *meta, size_t meta_len, const uint8_t *pk, size_t pk_len);
 esp_err_t vk_fido_store_restore_backup_blobs(const uint8_t *meta, size_t meta_len,
                                              const uint8_t *pk, size_t pk_len);
 
