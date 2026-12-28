@@ -1,0 +1,7 @@
+# Seeed XIAO ESP32-S3 (8 MB flash, 8 MB octal PSRAM) with the Wio-SX1262 board.
+# Layered on sdkconfig.defaults (see build_xiao.sh). The stock 4 MB partition
+# table is kept, which leaves the upper 4 MB free for later use.
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_VAULTKEY_LED_TYPE_GPIO=y
+CONFIG_VAULTKEY_LED_GPIO=48
