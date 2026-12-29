@@ -44,6 +44,8 @@ static const char *TAG = "vk_storage";
 #define VK_ENT_MAGIC            "VKVE"
 #define VK_BAK_MAGIC            "VKBK"
 #define VK_FORMAT_VERSION       1u  /* Entries and backup container */
+#define VK_KDF_ITERS_MIN        (VK_KDF_ITERATIONS / 10u)
+#define VK_KDF_ITERS_MAX        (VK_KDF_ITERATIONS * 2u)
 #define VK_WIPE_AFTER_FAILS     ((uint32_t)CONFIG_VAULTKEY_WIPE_AFTER_FAILS)
 #define VK_WIPE_RESTART_US      500000ULL
 #define VK_FAILS_IF_MISSING     10u /* Enough for the longest delay */
@@ -190,6 +192,7 @@ static void vk_lock_all_locked(void)
     memset(s_session_unlocked, 0, sizeof(s_session_unlocked));
     vk_fido_store_on_vault_locked();
     vk_free_export_buf();
+    vk_free_import_buf();
     if (s_autolock_timer) {
         esp_timer_stop(s_autolock_timer);
     }
@@ -408,7 +411,8 @@ static esp_err_t vk_load_header(vk_vault_header_t *out_hdr)
         return ESP_ERR_INVALID_SIZE;
     }
     if (memcmp(out_hdr->magic, VK_HDR_MAGIC, 4) != 0 ||
-        out_hdr->version < VK_BIND_NONE || out_hdr->version > VK_BIND_EFUSE_V2) {
+        out_hdr->version < VK_BIND_NONE || out_hdr->version > VK_BIND_EFUSE_V2 ||
+        out_hdr->kdf_iterations < VK_KDF_ITERS_MIN || out_hdr->kdf_iterations > VK_KDF_ITERS_MAX) {
         return ESP_ERR_INVALID_RESPONSE;
     }
     return ESP_OK;
@@ -768,7 +772,7 @@ static bool vk_parse_backup(const uint8_t *buf, size_t len, vk_backup_t *out)
         return false;
     }
     /* A huge number of rounds would freeze the device for hours */
-    if (hdr.kdf_iterations < VK_KDF_ITERATIONS / 10u || hdr.kdf_iterations > VK_KDF_ITERATIONS * 2u) {
+    if (hdr.kdf_iterations < VK_KDF_ITERS_MIN || hdr.kdf_iterations > VK_KDF_ITERS_MAX) {
         return false;
     }
     return (!out->fmeta && !out->fpk) ||
@@ -1111,14 +1115,14 @@ vk_status_t vk_storage_unlock(vk_transport_id_t transport, const char *password,
 vk_status_t vk_storage_lock_for(vk_transport_id_t transport)
 {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    if (s_lock_state == VK_LOCK_STATE_UNLOCKED && !vk_session_has_access_locked(transport)) {
-        xSemaphoreGive(s_mutex);
-        return VK_STATUS_ERR_LOCKED;
-    }
-    /* With the vault locked, leave passkeys alone that were unlocked with the PIN over USB */
     if (s_lock_state == VK_LOCK_STATE_UNLOCKED) {
+        if (!vk_session_has_access_locked(transport)) {
+            xSemaphoreGive(s_mutex);
+            return VK_STATUS_ERR_LOCKED;
+        }
         vk_lock_all_locked();
     }
+    /* No-op when already LOCKED/UNINIT so a PIN-unlocked USB FIDO_KEY stays intact */
     xSemaphoreGive(s_mutex);
     return VK_STATUS_OK;
 }
@@ -1749,8 +1753,9 @@ static bool vk_parse_hex_sha256(const char *hex, uint8_t out[32])
 }
 
 /*
- * A restore replaces the vault, so it needs the owner's session, or a device without a vault, or the
- * USB port. With CONFIG_VAULTKEY_RESTORE_CONFIRM all of them also need a hold. A locked vault cannot be replaced over Bluetooth.
+ * Locked vaults cannot be overwritten over BLE. Unlocked vaults accept import only
+ * from the owning session. Uninitialized vaults allow either transport; the caller
+ * enforces physical confirmation before commit.
  */
 static bool vk_import_allowed_locked(vk_transport_id_t transport)
 {
@@ -1778,6 +1783,11 @@ vk_status_t vk_storage_import_begin(vk_transport_id_t transport, uint32_t total_
         xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_LOCKED;
     }
+    vk_import_pending_for_locked(transport); /* Drops a waiting restore that has expired */
+    if (s_import_buf && s_import_owner != (int)transport) {
+        xSemaphoreGive(s_mutex);
+        return VK_STATUS_ERR_LOCKED;
+    }
     vk_free_import_buf();
 
     s_import_buf = vk_alloc_staging(total_size);
@@ -1800,14 +1810,20 @@ vk_status_t vk_storage_import_chunk(vk_transport_id_t transport, uint32_t offset
     if (out_completed) {
         *out_completed = false;
     }
+    if (!vk_is_valid_transport(transport)) {
+        return VK_STATUS_ERR_BAD_FORMAT;
+    }
 
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     if (!vk_import_allowed_locked(transport)) {
         xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_LOCKED;
     }
-    if (!s_import_buf || s_import_pending || s_import_complete || s_import_owner != (int)transport || data_len == 0 ||
-        offset != s_import_received || data_len > s_import_total_size - offset) {
+    if (!s_import_buf || s_import_pending || s_import_complete || s_import_owner != (int)transport) {
+        xSemaphoreGive(s_mutex);
+        return VK_STATUS_ERR_BAD_FORMAT;
+    }
+    if (!data || data_len == 0 || offset != s_import_received || data_len > s_import_total_size - offset) {
         vk_free_import_buf();
         xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_BAD_FORMAT;
@@ -1821,7 +1837,7 @@ vk_status_t vk_storage_import_chunk(vk_transport_id_t transport, uint32_t offset
         return VK_STATUS_OK;
     }
 
-    /* Final chunk received: verify SHA-256 and internal snapshot structure before atomic write */
+    /* Final chunk received: verify SHA-256 and structure before caller waits for BOOT confirmation */
     uint8_t actual_sha[32];
     esp_err_t err = vk_crypto_sha256(s_import_buf, s_import_total_size, actual_sha);
     if (err != ESP_OK || !vk_crypto_ct_equal(actual_sha, s_import_expected_sha256, 32)) {
@@ -1863,24 +1879,34 @@ vk_status_t vk_storage_import_confirm(vk_transport_id_t transport, bool touched)
          * Writing the password-only header to flash would leave a copy that can be attacked without
          * the device. Keep the backup in RAM until this session unlocks it, then store it bound.
          */
+        uint8_t *buf = s_import_buf;
+        s_import_buf = NULL; /* Locking drops the import buffer, but this one is still needed */
+        const uint32_t total_size = s_import_total_size;
         vk_lock_all_locked();
-        s_import_complete = false;
+        s_import_buf = buf;
+        s_import_total_size = total_size;
+        s_import_received = total_size;
+        s_import_owner = (int)transport;
         s_import_pending = true;
         s_import_deadline_us = esp_timer_get_time() + VK_IMPORT_PENDING_US;
     } else {
         vk_backup_t backup;
         vk_parse_backup(s_import_buf, s_import_total_size, &backup); /* Checked when it arrived */
+        vk_vault_header_t hdr;
+        const bool same_vault = vk_load_header(&hdr) == ESP_OK && memcmp(&hdr, backup.hdr, sizeof(hdr)) == 0;
         vk_status_t st = vk_commit_backup_locked(&backup, NULL, NULL);
         vk_free_import_buf();
         if (st != VK_STATUS_OK) {
             xSemaphoreGive(s_mutex);
             return st;
         }
-        vk_vault_header_t hdr;
-        if (vk_load_header(&hdr) == ESP_OK) {
-            memcpy(s_hdr_salt, hdr.salt, sizeof(s_hdr_salt));
+        /* Restoring the vault that is already here must not give back its password tries */
+        if (!same_vault) {
+            if (vk_load_header(&hdr) == ESP_OK) {
+                memcpy(s_hdr_salt, hdr.salt, sizeof(s_hdr_salt));
+            }
+            vk_clear_fails_locked();
         }
-        vk_clear_fails_locked();
         vk_lock_all_locked();
         s_lock_state = VK_LOCK_STATE_LOCKED;
     }

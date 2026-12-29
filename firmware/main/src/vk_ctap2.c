@@ -1242,7 +1242,7 @@ static size_t handle_get_assertion(const uint8_t *params, size_t params_len,
 
     uint8_t flags = (uint8_t)(CTAP2_FLAG_UP | (uv_verified ? CTAP2_FLAG_UV : 0u));
     uint32_t new_sc = 0;
-    /* Signing with a counter that was not saved could look like a cloned key later */
+    /* Never sign with a counter that was not persisted */
     if (vk_fido_store_bump_sign_count(matches[0].id, matches[0].is_discoverable, &new_sc) != ESP_OK) {
         vk_crypto_zeroize(matches, sizeof(matches));
         return status_traced(rsp, "GETASS", CTAP2_ERR_PROCESSING, "counter");
@@ -1297,7 +1297,7 @@ static size_t handle_reset(uint8_t *rsp,
                            vk_ctap2_keepalive_cb_t keepalive_cb,
                            void *keepalive_ctx)
 {
-    /* CTAP2 spec: authenticatorReset only allowed within 10s of power-on */
+    /* CTAP2 spec: authenticatorReset only allowed within 10s of genuine power-on */
     if (!s_power_cycled ||
         (esp_timer_get_time() - vk_fido_store_get_boot_time_us()) > CTAP2_RESET_BOOT_WINDOW_US) {
         return status_only(rsp, CTAP2_ERR_NOT_ALLOWED);

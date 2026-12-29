@@ -37,8 +37,8 @@ Everything here is optional. A normal build has none of it, and **only level 3 a
 
 | Level | Build with | Adds | Permanent |
 |---|---|---|---|
-| 1. Normal | the default | Encrypted vault, protected by the master password | No |
-| 2. Pairing and restore hold | `CONFIG_VAULTKEY_BLE_PAIRING=y`, `CONFIG_BT_NIMBLE_SM_LEGACY=n`, `CONFIG_VAULTKEY_RESTORE_CONFIRM=y` | Only your paired phone can connect over Bluetooth, and a restore needs a 2-second hold | No |
+| 1. Normal | the default | Encrypted vault, protected by the master password. A restore needs a tap on `BOOT` | No |
+| 2. Pairing and restore hold | `CONFIG_VAULTKEY_BLE_PAIRING=y`, `CONFIG_BT_NIMBLE_SM_LEGACY=n`, `CONFIG_VAULTKEY_RESTORE_CONFIRM=y` | Only your paired phone can connect over Bluetooth, and a restore needs a 2-second hold instead of a tap | No |
 | 3. Secret in the chip | `sdkconfig.secure` and `CONFIG_VAULTKEY_BINDING_EFUSE=y` | A copy of the flash cannot be attacked on another computer | **Yes:** uses one eFuse key slot |
 | 4. Secure Boot | level 3 and `sdkconfig.secureboot` | Only firmware signed with your key starts | **Yes:** lose the signing key and the device can never be updated again |
 

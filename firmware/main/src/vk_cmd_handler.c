@@ -18,6 +18,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,7 +52,32 @@ typedef struct {
 
 static vk_session_t s_sessions[VK_TRANSPORT_COUNT];
 static volatile uint32_t s_conn_gen[VK_TRANSPORT_COUNT];
+static volatile bool s_touch_cancel[VK_TRANSPORT_COUNT];
 static QueueHandle_t s_rx_queue = NULL;
+
+/* Cap BOOT wait at 10 s so CMD_INIT_VAULT / CMD_IMPORT_CHUNK stay inside the client 15 s timeout */
+#define VK_PRESENCE_TIMEOUT_CAP_MS  10000u
+
+/* A hold takes 2 s, so it gets a little more time */
+#define VK_HOLD_TIMEOUT_CAP_MS      12000u
+
+static bool vk_wait_for_presence(vk_transport_id_t transport, uint32_t gen, bool hold)
+{
+    const uint32_t cap_ms = hold ? VK_HOLD_TIMEOUT_CAP_MS : VK_PRESENCE_TIMEOUT_CAP_MS;
+    uint32_t wait_ms = (VK_TOUCH_TIMEOUT_MS < cap_ms) ? VK_TOUCH_TIMEOUT_MS : cap_ms;
+    s_touch_cancel[transport] = false;
+    atomic_thread_fence(memory_order_seq_cst);
+    if (s_conn_gen[transport] != gen) {
+        return false;
+    }
+    bool touched = hold ? vk_ux_wait_for_hold(wait_ms, &s_touch_cancel[transport])
+                        : vk_ux_wait_for_touch_cancellable(wait_ms, false, &s_touch_cancel[transport], NULL, NULL);
+    atomic_thread_fence(memory_order_seq_cst);
+    if (s_conn_gen[transport] != gen) {
+        return false;
+    }
+    return touched;
+}
 
 /* PSRAM-backed scratch buffers used exclusively by the single vk_cmd_task */
 static uint8_t *s_plain_rx = NULL;
@@ -182,6 +208,7 @@ static void vk_handle_hello(vk_transport_id_t transport, const uint8_t *inner, s
 {
     vk_session_t *s = &s_sessions[transport];
     vk_session_reset(transport);
+    s_touch_cancel[transport] = false;
     vk_refresh_led();
 
     /* Expected: [Opcode=0x01 (1B)] + [Reserved (1B)] + [C_pub (32B)] + [client_nonce (16B)] = 50B */
@@ -310,16 +337,21 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
             return;
         }
         uint32_t offset = vk_read_u32_le(body);
+        uint32_t gen = s_conn_gen[transport];
         bool completed = false;
         vk_status_t st = vk_storage_import_chunk(transport, offset, body + 4, body_len - 4, &completed);
-        if (completed) {
-            bool allowed = true;
+        if (st == VK_STATUS_OK && completed) {
 #ifdef CONFIG_VAULTKEY_RESTORE_CONFIRM
-            /* Replacing the vault takes a 2 s hold. The app waits 15 s for the reply. */
-            const uint32_t limit_ms = 12000;
-            allowed = vk_ux_wait_for_hold((VK_TOUCH_TIMEOUT_MS < limit_ms) ? VK_TOUCH_TIMEOUT_MS : limit_ms);
+            bool touched = vk_wait_for_presence(transport, gen, true);
+#else
+            bool touched = vk_wait_for_presence(transport, gen, false);
 #endif
-            st = vk_storage_import_confirm(transport, allowed);
+            if (s_conn_gen[transport] != gen) {
+                vk_storage_import_confirm(transport, false);
+                vk_refresh_led();
+                return;
+            }
+            st = vk_storage_import_confirm(transport, touched);
             completed = (st == VK_STATUS_OK);
             vk_refresh_led();
         }
@@ -330,7 +362,7 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
         return;
     }
 
-    /* Refuse early, so that a locked device does as little as possible with untrusted data */
+    /* Reject locked-only and unknown opcodes before parsing untrusted JSON */
     if (!vk_opcode_works_locked(opcode) && !vk_storage_is_unlocked_for(transport)) {
         vk_send_json_rsp(transport, true, opcode, VK_STATUS_ERR_LOCKED, NULL);
         return;
@@ -351,10 +383,22 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
     switch (opcode) {
     case VK_CMD_INIT_VAULT: {
         cJSON *jpass = cJSON_GetObjectItem(req, "password");
+        if (!cJSON_IsString(jpass) || jpass->valuestring[0] == '\0' ||
+            vk_storage_get_lock_state() != VK_LOCK_STATE_UNINIT) {
+            vk_send_json_rsp(transport, true, opcode, VK_STATUS_ERR_BAD_FORMAT, NULL);
+            break;
+        }
         uint32_t gen = s_conn_gen[transport];
-        vk_status_t st = cJSON_IsString(jpass)
-                         ? vk_storage_init_vault(transport, jpass->valuestring)
-                         : VK_STATUS_ERR_BAD_FORMAT;
+        bool touched = vk_wait_for_presence(transport, gen, false);
+        vk_refresh_led();
+        if (s_conn_gen[transport] != gen) {
+            break;
+        }
+        if (!touched) {
+            vk_send_json_rsp(transport, true, opcode, VK_STATUS_ERR_TOUCH_TMO, NULL);
+            break;
+        }
+        vk_status_t st = vk_storage_init_vault(transport, jpass->valuestring);
         if (st == VK_STATUS_OK && s_conn_gen[transport] != gen) {
             vk_storage_on_session_closed(transport);
             vk_refresh_led();
@@ -782,7 +826,8 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
     case VK_CMD_IMPORT_BEGIN: {
         cJSON *jsize = cJSON_GetObjectItem(req, "total_size");
         cJSON *jsha = cJSON_GetObjectItem(req, "sha256");
-        if (!cJSON_IsNumber(jsize) || !cJSON_IsString(jsha)) {
+        if (!cJSON_IsNumber(jsize) || !cJSON_IsString(jsha) ||
+            jsize->valuedouble < 1.0 || jsize->valuedouble > (double)VK_MAX_BACKUP_SIZE) {
             vk_send_json_rsp(transport, true, opcode, VK_STATUS_ERR_BAD_FORMAT, NULL);
             break;
         }
@@ -1157,7 +1202,9 @@ static void vk_cmd_task(void *arg)
         if (xQueueReceive(s_rx_queue, &msg, portMAX_DELAY) == pdTRUE) {
             if (msg.type == RX_EVT_STATE) {
                 s_sessions[msg.transport].connected = msg.connected;
-                if (!msg.connected) {
+                if (msg.connected) {
+                    s_touch_cancel[msg.transport] = false;
+                } else {
                     vk_session_reset(msg.transport);
                 }
                 vk_refresh_led();
@@ -1193,7 +1240,7 @@ esp_err_t vk_cmd_handler_init(void)
         return ESP_ERR_NO_MEM;
     }
 
-    /* 10 KB stack handles PBKDF2, mbedTLS GCM, and cJSON safely */
+    /* 10 KB stack handles PBKDF2, mbedTLS GCM, and cJSON with stack protection enabled */
     BaseType_t ok = xTaskCreate(vk_cmd_task, "vk_cmd", 10240, NULL, 5, NULL);
     vk_refresh_led();
     return (ok == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
@@ -1228,8 +1275,10 @@ void vk_cmd_on_transport_rx(vk_transport_id_t transport, const uint8_t *data, si
 void vk_cmd_on_transport_state(vk_transport_id_t transport, bool connected)
 {
     if (!connected && transport >= 0 && transport < VK_TRANSPORT_COUNT) {
-        /* Increment disconnect epoch immediately so an in-flight PBKDF2 unlock cannot leave VEK open */
+        /* Increment disconnect epoch and cancel any active BOOT prompt immediately */
         s_conn_gen[transport]++;
+        atomic_thread_fence(memory_order_seq_cst);
+        s_touch_cancel[transport] = true;
     }
     if (!s_rx_queue) {
         return;

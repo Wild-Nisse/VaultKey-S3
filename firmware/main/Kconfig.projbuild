@@ -108,12 +108,12 @@ menu "VaultKey-S3 Board & Security Configuration"
             Set BT_NIMBLE_SM_LEGACY=n as well, to refuse the weaker pairing method.
 
     config VAULTKEY_RESTORE_CONFIRM
-        bool "Hold BOOT or the touch pad to allow a restore"
+        bool "Ask for a 2 s hold instead of a tap to allow a restore"
         default n
         help
-            Restoring a backup replaces the vault. With this on, the last step waits for a 2 s hold,
-            so a program on the computer cannot do it alone. The LED stays on with a short gap every
-            second while it waits. The app does not mention the hold yet.
+            Restoring a backup replaces the vault, so it always needs a tap on BOOT or the touch pad.
+            With this on, it needs a 2 s hold instead, which is harder to do by accident. The LED
+            stays on with a short gap every second while it waits. The app only mentions a tap.
 
     choice VAULTKEY_BINDING
         prompt "Tie the vault to this device"

@@ -36,7 +36,7 @@ void vk_ux_set_pairing(bool active);
 /* Only one request can wait at a time, so one touch never approves two. Others fail at once. */
 bool vk_ux_wait_for_touch(uint32_t timeout_ms);
 /* For replacing the vault: needs a 2 s hold, so a tap meant for a sign-in does not approve it */
-bool vk_ux_wait_for_hold(uint32_t timeout_ms);
+bool vk_ux_wait_for_hold(uint32_t timeout_ms, volatile bool *cancel_flag);
 bool vk_ux_wait_for_touch_cancellable(uint32_t timeout_ms,
                                       bool fido_cyan_led,
                                       volatile bool *cancel_flag,

@@ -354,16 +354,16 @@ bool vk_ux_wait_for_touch_cancellable(uint32_t timeout_ms,
     return wait_for_touch(timeout_ms, fido_cyan_led, false, cancel_flag, keepalive_cb, keepalive_ctx);
 }
 
-bool vk_ux_wait_for_hold(uint32_t timeout_ms)
+bool vk_ux_wait_for_hold(uint32_t timeout_ms, volatile bool *cancel_flag)
 {
-    return wait_for_touch(timeout_ms, false, true, NULL, NULL, NULL);
+    return wait_for_touch(timeout_ms, false, true, cancel_flag, NULL, NULL);
 }
 
 static bool wait_for_touch(uint32_t timeout_ms, bool fido_cyan_led, bool hold, volatile bool *cancel_flag,
                            vk_ux_keepalive_cb_t keepalive_cb, void *keepalive_ctx)
 {
     if (atomic_flag_test_and_set(&s_touch_busy)) {
-        ESP_LOGW(TAG, "Refused: another request is waiting for a touch");
+        ESP_LOGW(TAG, "Touch request rejected: another wait is active");
         return false;
     }
     xEventGroupClearBits(s_touch_eg, TOUCH_EVT_BIT);
