@@ -107,6 +107,14 @@ menu "VaultKey-S3 Board & Security Configuration"
             Until a phone is paired, the device is not visible over Bluetooth.
             Set BT_NIMBLE_SM_LEGACY=n as well, to refuse the weaker pairing method.
 
+    config VAULTKEY_RESTORE_CONFIRM
+        bool "Hold BOOT or the touch pad to allow a restore"
+        default n
+        help
+            Restoring a backup replaces the vault. With this on, the last step waits for a 2 s hold,
+            so a program on the computer cannot do it alone. The LED stays on with a short gap every
+            second while it waits. The app does not mention the hold yet.
+
     choice VAULTKEY_BINDING
         prompt "Tie the vault to this device"
         default VAULTKEY_BINDING_NONE

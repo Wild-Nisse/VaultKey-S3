@@ -1750,7 +1750,7 @@ static bool vk_parse_hex_sha256(const char *hex, uint8_t out[32])
 
 /*
  * A restore replaces the vault, so it needs the owner's session, or a device without a vault, or the
- * USB port. All of them also need a touch. A locked vault cannot be replaced over Bluetooth.
+ * USB port. With CONFIG_VAULTKEY_RESTORE_CONFIRM all of them also need a hold. A locked vault cannot be replaced over Bluetooth.
  */
 static bool vk_import_allowed_locked(vk_transport_id_t transport)
 {

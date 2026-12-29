@@ -32,6 +32,18 @@ idf.py -B build/xiao -p <PORT> flash
 ```
 To enter the bootloader, hold the small `BOOT` button while plugging in USB. The partition table is unchanged, so the upper 4 MB of Flash stays unused.
 
+### Choosing a security level
+Everything here is optional. A normal build has none of it, and **only level 3 and 4 change the chip permanently**. The firmware never does that itself.
+
+| Level | Build with | Adds | Permanent |
+|---|---|---|---|
+| 1. Normal | the default | Encrypted vault, protected by the master password | No |
+| 2. Pairing and restore hold | `CONFIG_VAULTKEY_BLE_PAIRING=y`, `CONFIG_BT_NIMBLE_SM_LEGACY=n`, `CONFIG_VAULTKEY_RESTORE_CONFIRM=y` | Only your paired phone can connect over Bluetooth, and a restore needs a 2-second hold | No |
+| 3. Secret in the chip | `sdkconfig.secure` and `CONFIG_VAULTKEY_BINDING_EFUSE=y` | A copy of the flash cannot be attacked on another computer | **Yes:** uses one eFuse key slot |
+| 4. Secure Boot | level 3 and `sdkconfig.secureboot` | Only firmware signed with your key starts | **Yes:** lose the signing key and the device can never be updated again |
+
+Level 2 is a good choice for most people. Levels 3 and 4 are for a device that could be stolen by someone with technical skills. Together they stop such a person from loading their own firmware to guess the password.
+
 ### Hardened vault (`sdkconfig.secure`)
 Add it after the board file, for example `-D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.xiao_esp32s3;sdkconfig.secure"`. It ties the vault and the FIDO2 PIN to the device, and can erase the device after too many wrong master passwords (off by default).
 
@@ -52,7 +64,7 @@ Add it after the board file, for example `-D SDKCONFIG_DEFAULTS="sdkconfig.defau
 
 `sdkconfig.secureboot` makes the chip start only firmware signed with your own RSA-3072 key. Add it last, together with `CONFIG_VAULTKEY_BINDING_EFUSE=y`. The build is unsigned: sign `bootloader.bin` and `vaultkey_s3.bin` with `espsecure sign-data --version 2`.
 
-- The firmware never burns eFuses itself. `tools/secure-boot/burn.sh` does it step by step and expects the vault secret in key slot 0.
+- The firmware never burns eFuses itself. `tools/secure-boot/burn.sh` does it step by step, after asking you to type a confirmation, and expects the vault secret in key slot 0.
 - **Burn the vault secret first.** Secure Boot locks `RD_DIS`, so no key can be read-protected afterwards.
 - **Older signed firmware stays installable.** New vaults use a binding that older versions cannot use, so going back does not help to guess the password or PIN. Flash can still hold an older copy of the vault header: after updating from a version without this, erase the `vault` partition and restore a backup.
 - **Losing the signing key ends all updates**, and signing a weaker build lets anyone with the device install it.

@@ -102,7 +102,7 @@ vk_status_t vk_storage_import_begin(vk_transport_id_t transport, uint32_t total_
  * the backup's password. Ending the session first cancels the restore.
  */
 vk_status_t vk_storage_import_chunk(vk_transport_id_t transport, uint32_t offset, const uint8_t *data, size_t data_len, bool *out_completed);
-/* Call when a chunk reports completed. Without a touch the backup is dropped. */
+/* Call when a chunk reports completed. If touched is false, the backup is dropped. */
 vk_status_t vk_storage_import_confirm(vk_transport_id_t transport, bool touched);
 
 #ifdef __cplusplus
