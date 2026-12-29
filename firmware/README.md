@@ -40,6 +40,7 @@ Add it after the board file, for example `-D SDKCONFIG_DEFAULTS="sdkconfig.defau
 - **Start with a fresh vault after moving to the eFuse key.** Erase the `vault` and `nvs` partitions first: flash can still hold old copies that open with the password alone. Changing the password or PIN does not help against those copies.
 - **Erasing `nvs` makes a software-bound vault unreadable.** Only a backup brings it back.
 - Try counters live in flash with a MAC, so they cannot be forged or reset over USB. Someone who can read and write the flash chip directly can still put back an older copy, so use a long master password and PIN.
+- **Restoring a backup needs a 2-second hold** on the touch pad or `BOOT` when the upload finishes. The LED stays on with a short gap every second.
 - **Bluetooth only accepts a paired phone.** To pair, tap the touch pad or `BOOT` three times, hold it for about 3 seconds until the LED flickers, let go, and connect from the app within a minute. The new phone replaces the old one. If a phone was paired before and no longer connects, remove the device in its Bluetooth settings and pair again.
 
 ## Security & USB Composite Summary

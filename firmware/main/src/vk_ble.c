@@ -54,13 +54,16 @@ static const ble_uuid128_t s_chr_tx_uuid = BLE_UUID128_INIT(
 #define NOTIFY_SECURITY         BLE_GATT_CHR_F_NOTIFY_INDICATE_ENC
 #define PAIRING_WINDOW_US       60000000ULL
 #define SECURE_LINK_US          10000000ULL /* For a paired phone to encrypt the connection */
+#define PAIR_LINK_US            30000000ULL /* For the user to answer the prompt of a new phone */
 #define SM_LEVEL_REFUSE_PAIRING 1           /* NimBLE answers every pairing request with an error */
 #define SM_LEVEL_ALLOW_PAIRING  0
 
 void ble_store_config_init(void); /* NimBLE has no header for it */
 
 static volatile bool s_pairing = false;
-static volatile bool s_new_pairing = false; /* The current connection just paired */
+/* The phone that was accepted last. NimBLE reports a reused pairing just like a new one. */
+static ble_addr_t s_known;
+static bool s_has_known = false;
 static esp_timer_handle_t s_pairing_timer = NULL;
 static esp_timer_handle_t s_link_timer = NULL;
 #else
@@ -115,9 +118,10 @@ static void vk_ble_pairing_timeout(void *arg)
 static void vk_ble_link_timeout(void *arg)
 {
     (void)arg;
-    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && !s_accepted && !s_pairing) {
+    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && !s_accepted) {
         ESP_LOGW(TAG, "Dropping a device that is not paired");
         ble_gap_terminate(s_conn_handle, BLE_ERR_AUTH_FAIL);
+        esp_timer_start_once(s_link_timer, 1000000ULL); /* Try again if it is still there */
     }
 }
 
@@ -153,8 +157,14 @@ static void vk_ble_on_encrypted(uint16_t conn_handle)
         ble_gap_terminate(conn_handle, BLE_ERR_AUTH_FAIL);
         return;
     }
-    if (s_new_pairing) {
-        s_new_pairing = false;
+    const bool known = s_has_known && ble_addr_cmp(&s_known, &desc.peer_id_addr) == 0;
+    if (known && s_pairing) {
+        /* The current phone must not stop its replacement. It can come back when the window closes. */
+        ESP_LOGI(TAG, "Current phone turned away while pairing");
+        ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        return;
+    }
+    if (!known) {
         ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
         int count = vk_ble_bonds(peers);
         for (int i = 0; i < count; i++) {
@@ -162,6 +172,8 @@ static void vk_ble_on_encrypted(uint16_t conn_handle)
                 ble_gap_unpair(&peers[i]);
             }
         }
+        s_known = desc.peer_id_addr;
+        s_has_known = true;
         vk_ble_end_pairing();
         ESP_LOGI(TAG, "Phone paired; %d earlier pairing(s) removed", (count > 0) ? count - 1 : 0);
     }
@@ -240,9 +252,8 @@ static int vk_ble_gap_event(struct ble_gap_event *event, void *arg)
             s_accepted = false;
             ESP_LOGI(TAG, "BLE client connected (handle=%u)", (unsigned)s_conn_handle);
 #ifdef CONFIG_VAULTKEY_BLE_PAIRING
-            s_new_pairing = false;
             esp_timer_stop(s_link_timer);
-            esp_timer_start_once(s_link_timer, SECURE_LINK_US);
+            esp_timer_start_once(s_link_timer, s_pairing ? PAIR_LINK_US : SECURE_LINK_US);
             /* Makes the phone encrypt the connection, or ask its user to pair */
             ble_gap_security_initiate(s_conn_handle);
 #else
@@ -267,11 +278,6 @@ static int vk_ble_gap_event(struct ble_gap_event *event, void *arg)
         return 0;
 
 #ifdef CONFIG_VAULTKEY_BLE_PAIRING
-    case BLE_GAP_EVENT_PARING_COMPLETE:
-        /* Comes before ENC_CHANGE. Pairing can only have started while the window was open. */
-        s_new_pairing = (event->pairing_complete.status == 0);
-        return 0;
-
     case BLE_GAP_EVENT_ENC_CHANGE:
         if (event->enc_change.status == 0) {
             vk_ble_on_encrypted(event->enc_change.conn_handle);
@@ -287,6 +293,9 @@ static int vk_ble_gap_event(struct ble_gap_event *event, void *arg)
             return BLE_GAP_REPEAT_PAIRING_IGNORE;
         }
         ble_store_util_delete_peer(&desc.peer_id_addr);
+        if (s_has_known && ble_addr_cmp(&s_known, &desc.peer_id_addr) == 0) {
+            s_has_known = false;
+        }
         return BLE_GAP_REPEAT_PAIRING_RETRY;
     }
 #endif
@@ -377,6 +386,13 @@ static void vk_ble_on_sync(void)
         return;
     }
 
+#ifdef CONFIG_VAULTKEY_BLE_PAIRING
+    ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
+    if (!s_has_known && vk_ble_bonds(peers) > 0) {
+        s_known = peers[0];
+        s_has_known = true;
+    }
+#endif
     ble_att_set_preferred_mtu(VK_BLE_PREFERRED_MTU);
     vk_ble_advertise();
 }

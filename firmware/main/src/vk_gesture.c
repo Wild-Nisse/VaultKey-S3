@@ -11,6 +11,7 @@
 
 void vk_gesture_reset(vk_gesture_t *g)
 {
+    g->raw = false;
     g->touched = false;
     g->rejected = true;
     g->taps = 0;
@@ -20,6 +21,12 @@ void vk_gesture_reset(vk_gesture_t *g)
 vk_gesture_result_t vk_gesture_step(vk_gesture_t *g, bool touched, uint32_t elapsed_ms)
 {
     vk_gesture_result_t result = VK_GESTURE_NONE;
+
+    const bool sample = touched;
+    if (sample != g->raw) {
+        touched = g->touched; /* One odd sample changes nothing */
+    }
+    g->raw = sample;
 
     if (touched != g->touched) {
         if (touched) {
@@ -60,4 +67,19 @@ vk_gesture_result_t vk_gesture_step(vk_gesture_t *g, bool touched, uint32_t elap
         result = VK_GESTURE_LET_GO;
     }
     return result;
+}
+
+#define RELEASED_MS     100u
+
+bool vk_confirm_step(vk_confirm_t *c, bool touched, uint32_t hold_ms, uint32_t elapsed_ms)
+{
+    if (!touched) {
+        c->released_ms += elapsed_ms;
+        c->touched_ms = 0;
+    } else if (c->released_ms >= RELEASED_MS) {
+        c->touched_ms += elapsed_ms;
+    } else {
+        c->released_ms = 0;
+    }
+    return c->touched_ms >= hold_ms;
 }

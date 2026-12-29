@@ -16,6 +16,7 @@ typedef enum {
     VK_LED_STATE_WAIT_FIDO_TOUCH,     /* Pulsing Cyan (FIDO2 User Presence) */
     VK_LED_STATE_WINK,                /* Brief White/Cyan Wink (CTAPHID_WINK) */
     VK_LED_STATE_LET_GO,              /* Solid White: pairing gesture held long enough */
+    VK_LED_STATE_WAIT_HOLD,           /* Red, mostly on: hold to replace the vault */
     VK_LED_STATE_PAIRING,             /* Blue/White: a phone can pair now */
 } vk_led_state_t;
 
@@ -34,6 +35,8 @@ void vk_ux_set_pairing(bool active);
 
 /* Only one request can wait at a time, so one touch never approves two. Others fail at once. */
 bool vk_ux_wait_for_touch(uint32_t timeout_ms);
+/* For replacing the vault: needs a 2 s hold, so a tap meant for a sign-in does not approve it */
+bool vk_ux_wait_for_hold(uint32_t timeout_ms);
 bool vk_ux_wait_for_touch_cancellable(uint32_t timeout_ms,
                                       bool fido_cyan_led,
                                       volatile bool *cancel_flag,

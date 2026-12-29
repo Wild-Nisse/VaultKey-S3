@@ -91,6 +91,7 @@ static uint32_t s_entry_count = 0;
 /* Wrong passwords in a row. Counted per transport, so nobody nearby can lock out the USB port. */
 static uint32_t s_fails[VK_TRANSPORT_COUNT];
 static int64_t s_blocked_until_us[VK_TRANSPORT_COUNT];
+static uint8_t s_hdr_salt[VK_SALT_LEN]; /* Of the header on flash. The counters belong to it. */
 static bool s_wiping = false;
 
 static SemaphoreHandle_t s_mutex = NULL;
@@ -250,17 +251,21 @@ static esp_err_t vk_nvs_save_u32(const char *key, uint32_t val)
     return err;
 }
 
-static const char *vk_fails_name(vk_transport_id_t transport)
+static char vk_fails_kind(vk_transport_id_t transport)
 {
-    return (transport == VK_TRANSPORT_USB) ? "fails_usb" : "fails_ble";
+    return (transport == VK_TRANSPORT_USB) ? 'u' : 'b';
 }
 
 /* Loads the counters. hdr is the vault header, or NULL without a vault. */
 static void vk_load_fails(const vk_vault_header_t *hdr)
 {
+    memset(s_hdr_salt, 0, sizeof(s_hdr_salt));
+    if (hdr) {
+        memcpy(s_hdr_salt, hdr->salt, sizeof(s_hdr_salt));
+    }
     for (int t = 0; t < VK_TRANSPORT_COUNT; t++) {
         s_fails[t] = 0;
-        if (hdr && vk_tries_load(vk_fails_name((vk_transport_id_t)t), &s_fails[t]) != ESP_OK) {
+        if (hdr && vk_tries_load(vk_fails_kind((vk_transport_id_t)t), s_hdr_salt, &s_fails[t]) != ESP_OK) {
             if (vk_bind_has_tries((vk_bind_kind_t)hdr->version)) {
                 /* Someone removed it. Do not give the tries back. */
                 ESP_LOGW(TAG, "Wrong-password counter %d is missing; using the longest delay", t);
@@ -283,7 +288,7 @@ static esp_err_t vk_count_try_locked(vk_transport_id_t transport)
     if (s_fails[transport] < UINT32_MAX) {
         s_fails[transport]++;
     }
-    return vk_tries_save(vk_fails_name(transport), s_fails[transport]);
+    return vk_tries_save(vk_fails_kind(transport), s_hdr_salt, s_fails[transport]);
 }
 
 static void vk_clear_fails_locked(void)
@@ -291,7 +296,7 @@ static void vk_clear_fails_locked(void)
     for (int t = 0; t < VK_TRANSPORT_COUNT; t++) {
         s_fails[t] = 0;
         s_blocked_until_us[t] = 0;
-        vk_tries_save(vk_fails_name((vk_transport_id_t)t), 0);
+        vk_tries_save(vk_fails_kind((vk_transport_id_t)t), s_hdr_salt, 0);
     }
 }
 
@@ -465,8 +470,17 @@ static esp_err_t vk_store_vault_header(const char *password, const uint8_t vek[V
     if (err == ESP_OK) {
         err = vk_seal_header(VK_BIND_CURRENT, password, vek, &hdr);
     }
+    for (int t = 0; t < VK_TRANSPORT_COUNT && err == ESP_OK; t++) {
+        err = vk_tries_save(vk_fails_kind((vk_transport_id_t)t), hdr.salt, s_fails[t]);
+    }
     if (err == ESP_OK) {
         err = vk_write_file_atomic(VK_HDR_TMP_PATH, VK_HDR_PATH, (const uint8_t *)&hdr, sizeof(hdr));
+    }
+    if (err == ESP_OK) {
+        for (int t = 0; t < VK_TRANSPORT_COUNT; t++) {
+            vk_tries_erase(vk_fails_kind((vk_transport_id_t)t), s_hdr_salt);
+        }
+        memcpy(s_hdr_salt, hdr.salt, sizeof(s_hdr_salt));
     }
     return err;
 }
@@ -772,10 +786,9 @@ static vk_status_t vk_commit_backup_locked(const vk_backup_t *b, const char *pas
     if (err == ESP_OK) {
         err = vk_write_file_atomic(VK_ENT_TMP_PATH, VK_ENT_PATH, b->ent, b->ent_len);
     }
-    if (err == ESP_OK) {
-        /* A backup without passkeys keeps the ones on the device, but the new vault cannot open them */
-        err = b->fmeta ? vk_fido_store_restore_backup_blobs(b->fmeta, b->fmeta_len, b->fpk, b->fpk_len)
-                       : vk_fido_store_unlink_vault();
+    if (err == ESP_OK && b->fmeta) {
+        /* Without them the device keeps its own. The next unlock checks if the vault still opens them. */
+        err = vk_fido_store_restore_backup_blobs(b->fmeta, b->fmeta_len, b->fpk, b->fpk_len);
     }
     return (err == ESP_OK) ? VK_STATUS_OK : VK_STATUS_ERR_STORAGE;
 }
@@ -1030,7 +1043,7 @@ vk_status_t vk_storage_unlock(vk_transport_id_t transport, const char *password,
     if (err == ESP_ERR_NOT_FOUND) {
         /* The device secret is missing, so no password can work: do not count this as a wrong one */
         s_fails[transport]--;
-        vk_tries_save(vk_fails_name(transport), s_fails[transport]);
+        vk_tries_save(vk_fails_kind(transport), s_hdr_salt, s_fails[transport]);
         xSemaphoreGive(s_mutex);
         return VK_STATUS_ERR_STORAGE;
     }
@@ -1862,6 +1875,10 @@ vk_status_t vk_storage_import_confirm(vk_transport_id_t transport, bool touched)
         if (st != VK_STATUS_OK) {
             xSemaphoreGive(s_mutex);
             return st;
+        }
+        vk_vault_header_t hdr;
+        if (vk_load_header(&hdr) == ESP_OK) {
+            memcpy(s_hdr_salt, hdr.salt, sizeof(s_hdr_salt));
         }
         vk_clear_fails_locked();
         vk_lock_all_locked();

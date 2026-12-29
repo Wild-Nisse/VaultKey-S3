@@ -313,9 +313,9 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
         bool completed = false;
         vk_status_t st = vk_storage_import_chunk(transport, offset, body + 4, body_len - 4, &completed);
         if (completed) {
-            /* Replacing the vault takes a touch. The app waits 15 s for the reply. */
+            /* Replacing the vault takes a 2 s hold. The app waits 15 s for the reply. */
             const uint32_t limit_ms = 12000;
-            bool touched = vk_ux_wait_for_touch((VK_TOUCH_TIMEOUT_MS < limit_ms) ? VK_TOUCH_TIMEOUT_MS : limit_ms);
+            bool touched = vk_ux_wait_for_hold((VK_TOUCH_TIMEOUT_MS < limit_ms) ? VK_TOUCH_TIMEOUT_MS : limit_ms);
             st = vk_storage_import_confirm(transport, touched);
             completed = (st == VK_STATUS_OK);
             vk_refresh_led();

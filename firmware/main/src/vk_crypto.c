@@ -552,7 +552,8 @@ esp_err_t vk_crypto_gcm_decrypt(const uint8_t key[32],
         }
     }
     psa_destroy_key(key_id);
-    return (st == PSA_SUCCESS) ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+    /* Callers must be able to tell a wrong key from a failure such as running out of memory */
+    return (st == PSA_SUCCESS) ? ESP_OK : (st == PSA_ERROR_INVALID_SIGNATURE) ? ESP_ERR_INVALID_RESPONSE : ESP_FAIL;
 }
 
 bool vk_crypto_ct_equal(const uint8_t *a, const uint8_t *b, size_t len)
