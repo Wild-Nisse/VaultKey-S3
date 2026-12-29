@@ -118,13 +118,6 @@ menu "VaultKey-S3 Board & Security Configuration"
                 it. Until the key exists, creating or opening a vault fails.
     endchoice
 
-    config VAULTKEY_FIDO_MIN_PIN_LEN
-        int "Shortest FIDO2 PIN accepted for new PINs (characters)"
-        range 4 63
-        default 4
-        help
-            Applies when a PIN is set, changed or recovered. Existing PINs keep working.
-
     config VAULTKEY_WIPE_AFTER_FAILS
         int "Erase everything after this many wrong master passwords over USB (0 = never)"
         range 0 100

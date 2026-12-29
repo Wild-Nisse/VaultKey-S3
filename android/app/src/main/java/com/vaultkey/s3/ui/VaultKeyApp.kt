@@ -538,7 +538,6 @@ fun VaultKeyApp(
                     pinAlreadySet = fido?.pinSet == true,
                     retriesRemaining = fido?.retriesRemaining ?: 8,
                     maxRetries = fido?.maxRetries ?: 8,
-                    minPinLength = fido?.minPinLength ?: 4,
                     isBlocked = fido?.isBlocked == true,
                     isUpdating = uiState.isUpdatingSecurityCredential,
                     errorText = uiState.securitySheetError,

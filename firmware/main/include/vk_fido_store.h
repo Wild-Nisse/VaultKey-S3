@@ -72,15 +72,6 @@ bool vk_fido_store_has_meta(void);
 uint32_t vk_fido_store_get_passkey_count(void);
 int64_t vk_fido_store_get_boot_time_us(void);
 
-/* Length rules for a new PIN */
-bool vk_fido_store_pin_allowed(const uint8_t *pin, size_t len);
-
-/*
- * The minimum to report to browsers. They may also apply it when asking for the current PIN, so an
- * older, shorter PIN keeps this low until it is changed.
- */
-uint8_t vk_fido_store_advertised_min_pin_len(void);
-
 /* PIN management (CTAP2 PIN Protocol v1) */
 typedef void (*vk_fido_progress_cb_t)(void *ctx);
 

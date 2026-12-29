@@ -845,7 +845,6 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
         cJSON_AddNumberToObject(rsp, "retries_remaining", (double)retries);
         cJSON_AddNumberToObject(rsp, "max_retries", (double)max_retries);
         cJSON_AddBoolToObject(rsp, "blocked", retries == 0u);
-        cJSON_AddNumberToObject(rsp, "min_pin_len", CONFIG_VAULTKEY_FIDO_MIN_PIN_LEN);
         uint32_t pk_count = vk_storage_is_unlocked_for(transport) ? vk_fido_store_get_passkey_count() : 0u;
         cJSON_AddNumberToObject(rsp, "passkey_count", (double)pk_count);
         cJSON *trace_arr = cJSON_CreateArray();
@@ -909,7 +908,7 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
             break;
         }
         size_t new_len = strlen(jnew->valuestring);
-        if (!vk_fido_store_pin_allowed((const uint8_t *)jnew->valuestring, new_len)) {
+        if (new_len < 4 || new_len > 63) {
             vk_send_json_rsp(transport, true, opcode, VK_STATUS_ERR_BAD_FORMAT, NULL);
             break;
         }

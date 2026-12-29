@@ -239,7 +239,6 @@ fun FidoPinSheet(
     pinAlreadySet: Boolean,
     retriesRemaining: Int,
     maxRetries: Int,
-    minPinLength: Int,
     isBlocked: Boolean,
     isUpdating: Boolean,
     errorText: String?,
@@ -261,8 +260,7 @@ fun FidoPinSheet(
     val recoveryActive = pinAlreadySet && (isBlocked || useMasterRecovery)
     val maxChanged = selectedMaxRetries != maxRetries
     val newBytes = newPin.toByteArray(Charsets.UTF_8).size
-    val validLen = newPin.codePointCount(0, newPin.length) >= minPinLength && newBytes <= 63
-    val invalidLen = newPin.isNotEmpty() && !validLen
+    val invalidLen = newPin.isNotEmpty() && (newBytes < 4 || newBytes > 63)
     val mismatch = confirmPin.isNotEmpty() && confirmPin != newPin
     /* Allow saving retry limit alone both when a PIN is set and when unset */
     val onlyUpdatingMax = !recoveryActive &&
@@ -271,9 +269,9 @@ fun FidoPinSheet(
     val canSubmit = !isUpdating && if (onlyUpdatingMax) {
         true
     } else if (recoveryActive) {
-        masterPassword.isNotEmpty() && validLen && newPin == confirmPin
+        masterPassword.isNotEmpty() && newBytes in 4..63 && newPin == confirmPin
     } else {
-        (!pinAlreadySet || currentPin.isNotEmpty()) && validLen && newPin == confirmPin
+        (!pinAlreadySet || currentPin.isNotEmpty()) && newBytes in 4..63 && newPin == confirmPin
     }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -451,13 +449,13 @@ fun FidoPinSheet(
                     }
                 },
                 enabled = !isUpdating,
-                label = { Text("New FIDO2 PIN ($minPinLength-63 chars)") },
+                label = { Text("New FIDO2 PIN (4-63 chars)") },
                 singleLine = true,
                 isError = invalidLen,
                 supportingText = {
                     Text(
                         when {
-                            invalidLen -> "Must be at least $minPinLength characters and at most 63 bytes"
+                            invalidLen -> "Must be 4 to 63 UTF-8 bytes"
                             onlyUpdatingMax -> "Tap Save Retry Limit to update attempt limit only."
                             !isBlocked && !recoveryActive -> "Leave blank to update only max attempts."
                             else -> "Used to verify USB Passkey sign-ins."

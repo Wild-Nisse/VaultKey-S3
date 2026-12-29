@@ -214,7 +214,6 @@ data class FidoStatusResponse(
     @Json(name = "max_retries") val maxRetries: Int = 8,
     @Json(name = "blocked") val blocked: Boolean = false,
     @Json(name = "passkey_count") val passkeyCount: Int = 0,
-    @Json(name = "min_pin_len") val minPinLength: Int = 4,
     @Json(name = "last_trace") val lastTrace: List<String> = emptyList()
 ) {
     val isBlocked: Boolean

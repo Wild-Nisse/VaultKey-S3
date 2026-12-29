@@ -4,7 +4,5 @@
 # Change to CONFIG_VAULTKEY_BINDING_EFUSE=y once the chip has an HMAC_UP key.
 CONFIG_VAULTKEY_BINDING_SOFTWARE=y
 
-CONFIG_VAULTKEY_FIDO_MIN_PIN_LEN=6
-
 # Erase everything after this many wrong master passwords in a row over USB. 0 = never.
 CONFIG_VAULTKEY_WIPE_AFTER_FAILS=0
