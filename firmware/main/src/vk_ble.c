@@ -388,9 +388,13 @@ static void vk_ble_on_sync(void)
 
 #ifdef CONFIG_VAULTKEY_BLE_PAIRING
     ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
-    if (!s_has_known && vk_ble_bonds(peers) > 0) {
-        s_known = peers[0];
+    int count = vk_ble_bonds(peers); /* Oldest first */
+    if (!s_has_known && count > 0) {
+        s_known = peers[count - 1];
         s_has_known = true;
+        for (int i = 0; i < count - 1; i++) {
+            ble_gap_unpair(&peers[i]); /* Left over if the power was cut while switching phones */
+        }
     }
 #endif
     ble_att_set_preferred_mtu(VK_BLE_PREFERRED_MTU);
