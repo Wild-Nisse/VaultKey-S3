@@ -54,3 +54,4 @@ Add it after the board file, for example `-D SDKCONFIG_DEFAULTS="sdkconfig.defau
 - **Burn the vault secret first.** Secure Boot locks `RD_DIS`, so no key can be read-protected afterwards.
 - **Losing the signing key ends all updates**, and signing a weaker build lets anyone with the device install it.
 - Flash writes still work after the switch to secure download mode; reading flash over USB, running code from RAM and changing eFuses with `espefuse` do not.
+- In secure download mode, update with `esptool --chip esp32s3 --no-stub write-flash --flash-mode keep --flash-freq keep --flash-size 8MB 0x10000 <signed app>`, using your board's flash size. With `--flash-size keep` the chip refuses to write.
