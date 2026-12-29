@@ -41,7 +41,7 @@ Add it after the board file, for example `-D SDKCONFIG_DEFAULTS="sdkconfig.defau
 - **Erasing `nvs` makes a software-bound vault unreadable.** Only a backup brings it back.
 - Try counters live in flash with a MAC, so they cannot be forged or reset over USB. Someone who can read and write the flash chip directly can still put back an older copy, so use a long master password and PIN.
 - **Restoring a backup needs a 2-second hold** on the touch pad or `BOOT` when the upload finishes. The LED stays on with a short gap every second.
-- **Bluetooth only accepts a paired phone.** To pair, tap the touch pad or `BOOT` three times, hold it for about 3 seconds until the LED flickers, let go, and connect from the app within a minute. The new phone replaces the old one. If a phone was paired before and no longer connects, remove the device in its Bluetooth settings and pair again.
+- **Bluetooth only accepts a paired phone.** To pair, tap the touch pad or `BOOT` three times, hold it for about 3 seconds until the LED flickers, let go, and connect from the app within a minute. The new phone replaces the old one. Step-by-step guide: [PAIRING.md](../PAIRING.md).
 
 ## Security & USB Composite Summary
 - **Session Tunnel:** Constant-time RFC 7748 `X25519` + `HKDF-SHA256` (`"VaultKey-Session-v1"`) + `AES-256-GCM` with monotonic directional nonces (`direction_prefix (4B LE) || msg_counter (8B LE)`).
@@ -58,3 +58,4 @@ Add it after the board file, for example `-D SDKCONFIG_DEFAULTS="sdkconfig.defau
 - **Losing the signing key ends all updates**, and signing a weaker build lets anyone with the device install it.
 - Flash writes still work after the switch to secure download mode; reading flash over USB, running code from RAM and changing eFuses with `espefuse` do not.
 - In secure download mode, update with `esptool --chip esp32s3 --no-stub write-flash --flash-mode keep --flash-freq keep --flash-size 8MB 0x10000 <signed app>`, using your board's flash size. With `--flash-size keep` the chip refuses to write.
+- **Write the app in pieces**, for example 128 KB each. The bootloader starts a 9-second watchdog that `esptool` cannot turn off in this mode, so it can cut off one long write. The device then does not start until the whole app is written; the vault is not affected. Repeat any piece that fails.
