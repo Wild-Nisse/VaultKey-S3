@@ -251,6 +251,27 @@ static void vk_handle_hello(vk_transport_id_t transport, const uint8_t *inner, s
     ESP_LOGI(TAG, "X25519 session established on transport %d", (int)transport);
 }
 
+static bool vk_opcode_works_locked(uint8_t opcode)
+{
+    switch (opcode) {
+    case VK_CMD_INIT_VAULT:
+    case VK_CMD_UNLOCK:
+    case VK_CMD_LOCK:
+    case VK_CMD_TIME_SYNC:
+    case VK_CMD_IMPORT_BEGIN:
+    case VK_CMD_GET_FIDO_STATUS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Cutting off a password that is too long would save one that does not work */
+static bool vk_fits(const cJSON *item, size_t cap)
+{
+    return !cJSON_IsString(item) || strlen(item->valuestring) < cap;
+}
+
 static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
                                 const uint8_t *inner, size_t inner_len)
 {
@@ -292,12 +313,23 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
         bool completed = false;
         vk_status_t st = vk_storage_import_chunk(transport, offset, body + 4, body_len - 4, &completed);
         if (completed) {
+            /* Replacing the vault takes a touch. The app waits 15 s for the reply. */
+            const uint32_t limit_ms = 12000;
+            bool touched = vk_ux_wait_for_touch((VK_TOUCH_TIMEOUT_MS < limit_ms) ? VK_TOUCH_TIMEOUT_MS : limit_ms);
+            st = vk_storage_import_confirm(transport, touched);
+            completed = (st == VK_STATUS_OK);
             vk_refresh_led();
         }
         cJSON *rsp = cJSON_CreateObject();
         cJSON_AddBoolToObject(rsp, "completed", completed);
         vk_send_cjson_rsp(transport, true, opcode, st, rsp);
         cJSON_Delete(rsp);
+        return;
+    }
+
+    /* Refuse early, so that a locked device does as little as possible with untrusted data */
+    if (!vk_opcode_works_locked(opcode) && !vk_storage_is_unlocked_for(transport)) {
+        vk_send_json_rsp(transport, true, opcode, VK_STATUS_ERR_LOCKED, NULL);
         return;
     }
 
@@ -529,6 +561,11 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
         cJSON *jdig = cJSON_GetObjectItem(req, "totp_digits");
         cJSON *jper = cJSON_GetObjectItem(req, "totp_period");
 
+        if (!vk_fits(jpass, sizeof(up.pass)) || !vk_fits(jtotp, sizeof(up.totp_secret)) ||
+            !vk_fits(juser, sizeof(up.user))) {
+            vk_send_json_rsp(transport, true, opcode, VK_STATUS_ERR_BAD_FORMAT, NULL);
+            break;
+        }
         up.id = cJSON_IsNumber(jid) ? (uint32_t)jid->valuedouble : 0;
         if (cJSON_IsString(jtitle))  snprintf(up.title, sizeof(up.title), "%s", jtitle->valuestring);
         if (cJSON_IsString(juser))   snprintf(up.user, sizeof(up.user), "%s", juser->valuestring);
@@ -853,7 +890,8 @@ static void vk_dispatch_command(vk_transport_id_t transport, bool was_encrypted,
         cJSON_AddNumberToObject(rsp, "passkey_count", (double)pk_count);
         cJSON *trace_arr = cJSON_CreateArray();
         char lines[VK_FIDO_TRACE_CAP][VK_FIDO_TRACE_LINE_LEN];
-        size_t tcnt = vk_ctap2_trace_snapshot(lines, VK_FIDO_TRACE_CAP);
+        /* The trace names the websites used, so only the owner gets it */
+        size_t tcnt = vk_storage_is_unlocked_for(transport) ? vk_ctap2_trace_snapshot(lines, VK_FIDO_TRACE_CAP) : 0;
         for (size_t i = 0; i < tcnt; i++) {
             cJSON_AddItemToArray(trace_arr, cJSON_CreateString(lines[i]));
         }
@@ -1152,8 +1190,8 @@ esp_err_t vk_cmd_handler_init(void)
         return ESP_ERR_NO_MEM;
     }
 
-    /* 8 KB stack handles PBKDF2, mbedTLS GCM, and cJSON safely */
-    BaseType_t ok = xTaskCreate(vk_cmd_task, "vk_cmd", 8192, NULL, 5, NULL);
+    /* 10 KB stack handles PBKDF2, mbedTLS GCM, and cJSON safely */
+    BaseType_t ok = xTaskCreate(vk_cmd_task, "vk_cmd", 10240, NULL, 5, NULL);
     vk_refresh_led();
     return (ok == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
 }

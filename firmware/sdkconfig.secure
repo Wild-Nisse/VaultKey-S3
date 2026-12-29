@@ -6,3 +6,7 @@ CONFIG_VAULTKEY_BINDING_SOFTWARE=y
 
 # Erase everything after this many wrong master passwords in a row over USB. 0 = never.
 CONFIG_VAULTKEY_WIPE_AFTER_FAILS=0
+
+# Only talk to a paired phone over Bluetooth, and refuse the older, weaker pairing method
+CONFIG_VAULTKEY_BLE_PAIRING=y
+# CONFIG_BT_NIMBLE_SM_LEGACY is not set

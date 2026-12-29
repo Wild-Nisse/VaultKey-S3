@@ -15,15 +15,24 @@ typedef enum {
     VK_LED_STATE_WAIT_TOUCH,          /* Fast Yellow Blink (Auto-Type) */
     VK_LED_STATE_WAIT_FIDO_TOUCH,     /* Pulsing Cyan (FIDO2 User Presence) */
     VK_LED_STATE_WINK,                /* Brief White/Cyan Wink (CTAPHID_WINK) */
+    VK_LED_STATE_LET_GO,              /* Solid White: pairing gesture held long enough */
+    VK_LED_STATE_PAIRING,             /* Blue/White: a phone can pair now */
 } vk_led_state_t;
 
 typedef void (*vk_ux_long_press_cb_t)(void);
 typedef void (*vk_ux_keepalive_cb_t)(void *ctx);
+typedef void (*vk_ux_pairing_cb_t)(void);
 
 esp_err_t vk_ux_init(vk_ux_long_press_cb_t on_long_press_lock);
 void vk_ux_set_led_state(vk_led_state_t state);
 void vk_ux_refresh_status_led(bool transport_connected, int lock_state);
 void vk_ux_wink(void);
+
+/* Called from the UX task after the pairing gesture (see vk_gesture.h) */
+void vk_ux_set_pairing_cb(vk_ux_pairing_cb_t cb);
+void vk_ux_set_pairing(bool active);
+
+/* Only one request can wait at a time, so one touch never approves two. Others fail at once. */
 bool vk_ux_wait_for_touch(uint32_t timeout_ms);
 bool vk_ux_wait_for_touch_cancellable(uint32_t timeout_ms,
                                       bool fido_cyan_led,

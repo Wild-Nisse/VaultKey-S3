@@ -1,9 +1,11 @@
 #include "vk_ble.h"
 #include "vk_protocol.h"
+#include "vk_ux.h"
 #include "board_config.h"
 
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "host/ble_hs.h"
@@ -47,7 +49,132 @@ static const ble_uuid128_t s_chr_tx_uuid = BLE_UUID128_INIT(
     0x93, 0xf3, 0xa3, 0xb5, 0x03, 0x00, 0x40, 0x6e
 );
 
+#ifdef CONFIG_VAULTKEY_BLE_PAIRING
+#define WRITE_SECURITY          BLE_GATT_CHR_F_WRITE_ENC
+#define NOTIFY_SECURITY         BLE_GATT_CHR_F_NOTIFY_INDICATE_ENC
+#define PAIRING_WINDOW_US       60000000ULL
+#define SECURE_LINK_US          10000000ULL /* For a paired phone to encrypt the connection */
+#define SM_LEVEL_REFUSE_PAIRING 1           /* NimBLE answers every pairing request with an error */
+#define SM_LEVEL_ALLOW_PAIRING  0
+
+void ble_store_config_init(void); /* NimBLE has no header for it */
+
+static volatile bool s_pairing = false;
+static volatile bool s_new_pairing = false; /* The current connection just paired */
+static esp_timer_handle_t s_pairing_timer = NULL;
+static esp_timer_handle_t s_link_timer = NULL;
+#else
+#define WRITE_SECURITY          0
+#define NOTIFY_SECURITY         0
+#endif
+
+/* Set once the peer may talk to the command handler */
+static volatile bool s_accepted = false;
+
 static void vk_ble_advertise(void);
+
+static void vk_ble_accept(void)
+{
+    s_accepted = true;
+    if (s_conn_cb) {
+        s_conn_cb(true);
+    }
+}
+
+#ifdef CONFIG_VAULTKEY_BLE_PAIRING
+static int vk_ble_bonds(ble_addr_t out[CONFIG_BT_NIMBLE_MAX_BONDS])
+{
+    int count = 0;
+    return (ble_store_util_bonded_peers(out, &count, CONFIG_BT_NIMBLE_MAX_BONDS) == 0) ? count : 0;
+}
+
+static void vk_ble_end_pairing(void)
+{
+    s_pairing = false;
+    ble_hs_cfg.sm_sec_lvl = SM_LEVEL_REFUSE_PAIRING;
+    esp_timer_stop(s_pairing_timer);
+    vk_ux_set_pairing(false);
+}
+
+static void vk_ble_pairing_timeout(void *arg)
+{
+    (void)arg;
+    ESP_LOGI(TAG, "Pairing window closed");
+    vk_ble_end_pairing();
+    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && !s_accepted) {
+        ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+    } else {
+        ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
+        if (vk_ble_bonds(peers) == 0) {
+            ble_gap_adv_stop();
+        }
+    }
+}
+
+/* Unpaired devices must not keep the only connection busy */
+static void vk_ble_link_timeout(void *arg)
+{
+    (void)arg;
+    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && !s_accepted && !s_pairing) {
+        ESP_LOGW(TAG, "Dropping a device that is not paired");
+        ble_gap_terminate(s_conn_handle, BLE_ERR_AUTH_FAIL);
+    }
+}
+
+void vk_ble_start_pairing(void)
+{
+    if (!s_pairing_timer) {
+        return;
+    }
+    ESP_LOGI(TAG, "Pairing window open");
+    s_pairing = true;
+    ble_hs_cfg.sm_sec_lvl = SM_LEVEL_ALLOW_PAIRING;
+    esp_timer_stop(s_pairing_timer);
+    esp_timer_start_once(s_pairing_timer, PAIRING_WINDOW_US);
+    vk_ux_set_pairing(true);
+    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM); /* Make room. Then advertises. */
+    } else {
+        vk_ble_advertise();
+    }
+}
+
+static int vk_ble_store_status(struct ble_store_status_event *event, void *arg)
+{
+    /* Only one phone stays paired, so the store fills up only after an interrupted pairing */
+    return s_pairing ? ble_store_util_status_rr(event, arg) : BLE_HS_ESTORE_CAP;
+}
+
+static void vk_ble_on_encrypted(uint16_t conn_handle)
+{
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(conn_handle, &desc) != 0 || !desc.sec_state.encrypted || !desc.sec_state.bonded) {
+        ESP_LOGW(TAG, "Connection is not secured with a stored pairing");
+        ble_gap_terminate(conn_handle, BLE_ERR_AUTH_FAIL);
+        return;
+    }
+    if (s_new_pairing) {
+        s_new_pairing = false;
+        ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
+        int count = vk_ble_bonds(peers);
+        for (int i = 0; i < count; i++) {
+            if (ble_addr_cmp(&peers[i], &desc.peer_id_addr) != 0) {
+                ble_gap_unpair(&peers[i]);
+            }
+        }
+        vk_ble_end_pairing();
+        ESP_LOGI(TAG, "Phone paired; %d earlier pairing(s) removed", (count > 0) ? count - 1 : 0);
+    }
+    esp_timer_stop(s_link_timer);
+    if (!s_accepted) {
+        vk_ble_accept();
+    }
+}
+#else
+void vk_ble_start_pairing(void)
+{
+}
+#endif
 
 static int vk_gatt_chr_access(uint16_t conn_handle, uint16_t attr_handle,
                               struct ble_gatt_access_ctxt *ctxt, void *arg)
@@ -57,6 +184,9 @@ static int vk_gatt_chr_access(uint16_t conn_handle, uint16_t attr_handle,
     (void)arg;
 
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        if (!s_accepted) {
+            return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+        }
         uint16_t total = OS_MBUF_PKTLEN(ctxt->om);
         if (total == 0 || total > 1024) {
             return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
@@ -84,12 +214,12 @@ static const struct ble_gatt_svc_def s_gatt_svcs[] = {
             {
                 .uuid = &s_chr_rx_uuid.u,
                 .access_cb = vk_gatt_chr_access,
-                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP | WRITE_SECURITY,
             },
             {
                 .uuid = &s_chr_tx_uuid.u,
                 .access_cb = vk_gatt_chr_access,
-                .flags = BLE_GATT_CHR_F_NOTIFY,
+                .flags = BLE_GATT_CHR_F_NOTIFY | NOTIFY_SECURITY,
                 .val_handle = &s_tx_val_handle,
             },
             {0}
@@ -107,10 +237,17 @@ static int vk_ble_gap_event(struct ble_gap_event *event, void *arg)
             s_conn_handle = event->connect.conn_handle;
             s_att_mtu = 23;
             s_notify_enabled = false;
+            s_accepted = false;
             ESP_LOGI(TAG, "BLE client connected (handle=%u)", (unsigned)s_conn_handle);
-            if (s_conn_cb) {
-                s_conn_cb(true);
-            }
+#ifdef CONFIG_VAULTKEY_BLE_PAIRING
+            s_new_pairing = false;
+            esp_timer_stop(s_link_timer);
+            esp_timer_start_once(s_link_timer, SECURE_LINK_US);
+            /* Makes the phone encrypt the connection, or ask its user to pair */
+            ble_gap_security_initiate(s_conn_handle);
+#else
+            vk_ble_accept();
+#endif
         } else {
             s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
             vk_ble_advertise();
@@ -122,11 +259,37 @@ static int vk_ble_gap_event(struct ble_gap_event *event, void *arg)
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_notify_enabled = false;
         s_att_mtu = 23;
-        if (s_conn_cb) {
+        if (s_accepted && s_conn_cb) {
             s_conn_cb(false);
         }
+        s_accepted = false;
         vk_ble_advertise();
         return 0;
+
+#ifdef CONFIG_VAULTKEY_BLE_PAIRING
+    case BLE_GAP_EVENT_PARING_COMPLETE:
+        /* Comes before ENC_CHANGE. Pairing can only have started while the window was open. */
+        s_new_pairing = (event->pairing_complete.status == 0);
+        return 0;
+
+    case BLE_GAP_EVENT_ENC_CHANGE:
+        if (event->enc_change.status == 0) {
+            vk_ble_on_encrypted(event->enc_change.conn_handle);
+        } else {
+            ESP_LOGW(TAG, "Encryption failed (status=%d)", event->enc_change.status);
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        /* The phone forgot the key. Only reached while the window is open. */
+        struct ble_gap_conn_desc desc;
+        if (!s_pairing || ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) != 0) {
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
+        ble_store_util_delete_peer(&desc.peer_id_addr);
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
+#endif
 
     case BLE_GAP_EVENT_MTU:
         s_att_mtu = event->mtu.value;
@@ -154,6 +317,14 @@ static void vk_ble_advertise(void)
     struct ble_hs_adv_fields fields;
     struct ble_hs_adv_fields rsp_fields;
     struct ble_gap_adv_params adv_params;
+
+#ifdef CONFIG_VAULTKEY_BLE_PAIRING
+    ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
+    if (!s_pairing && vk_ble_bonds(peers) == 0) {
+        ESP_LOGI(TAG, "No phone paired; staying invisible");
+        return;
+    }
+#endif
 
     /* Primary Adv: Flags + 128-bit Service UUID (fits inside 31B legacy PDU) */
     memset(&fields, 0, sizeof(fields));
@@ -242,6 +413,19 @@ esp_err_t vk_ble_init(vk_ble_rx_cb_t rx_cb, vk_ble_conn_cb_t conn_cb)
 
     ble_hs_cfg.sync_cb = vk_ble_on_sync;
     ble_hs_cfg.reset_cb = vk_ble_on_reset;
+#ifdef CONFIG_VAULTKEY_BLE_PAIRING
+    const esp_timer_create_args_t pairing_args = {.callback = vk_ble_pairing_timeout, .name = "vk_pairing"};
+    const esp_timer_create_args_t link_args = {.callback = vk_ble_link_timeout, .name = "vk_ble_link"};
+    ESP_ERROR_CHECK(esp_timer_create(&link_args, &s_link_timer));
+    ESP_ERROR_CHECK(esp_timer_create(&pairing_args, &s_pairing_timer));
+    ble_hs_cfg.sm_sec_lvl = SM_LEVEL_REFUSE_PAIRING;
+    ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_NO_IO;
+    ble_hs_cfg.sm_bonding = 1;
+    ble_hs_cfg.sm_sc = 1;
+    ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.store_status_cb = vk_ble_store_status;
+#endif
 
     ble_svc_gap_init();
     ble_svc_gatt_init();
@@ -256,6 +440,9 @@ esp_err_t vk_ble_init(vk_ble_rx_cb_t rx_cb, vk_ble_conn_cb_t conn_cb)
         return ESP_FAIL;
     }
 
+#ifdef CONFIG_VAULTKEY_BLE_PAIRING
+    ble_store_config_init();
+#endif
     nimble_port_freertos_init(vk_nimble_host_task);
     ESP_LOGI(TAG, "NimBLE initialized as '%s'", s_device_name);
     return ESP_OK;
@@ -266,7 +453,7 @@ esp_err_t vk_ble_send(const uint8_t *data, size_t len)
     if (!data || len == 0) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || !s_accepted) {
         return ESP_ERR_INVALID_STATE;
     }
     if (s_tx_val_handle == 0) {
@@ -370,5 +557,5 @@ esp_err_t vk_ble_send(const uint8_t *data, size_t len)
 
 bool vk_ble_is_connected(void)
 {
-    return s_conn_handle != BLE_HS_CONN_HANDLE_NONE;
+    return s_accepted;
 }

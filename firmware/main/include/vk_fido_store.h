@@ -121,8 +121,12 @@ esp_err_t vk_fido_store_reset(void);
 
 /* Encrypted backup helpers (reads/writes raw encrypted blobs verbatim) */
 /* drop_pin leaves the PIN slot out. ESP_ERR_INVALID_STATE: only the PIN can open the passkeys. */
-esp_err_t vk_fido_store_read_backup_blobs(bool drop_pin, uint8_t **out_meta, size_t *out_meta_len,
+/* Fails if the backup would hold passkeys that vek cannot open */
+esp_err_t vk_fido_store_read_backup_blobs(const uint8_t vek[VK_VEK_LEN], bool drop_pin,
+                                          uint8_t **out_meta, size_t *out_meta_len,
                                           uint8_t **out_pk, size_t *out_pk_len);
+/* Call when the vault key changes without new passkeys */
+esp_err_t vk_fido_store_unlink_vault(void);
 bool vk_fido_store_backup_valid(const uint8_t *meta, size_t meta_len, const uint8_t *pk, size_t pk_len);
 esp_err_t vk_fido_store_restore_backup_blobs(const uint8_t *meta, size_t meta_len,
                                              const uint8_t *pk, size_t pk_len);

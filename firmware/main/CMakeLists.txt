@@ -4,6 +4,7 @@ idf_component_register(
         "src/vk_x25519.c"
         "src/vk_crypto.c"
         "src/vk_bind.c"
+        "src/vk_tries.c"
         "src/vk_storage.c"
         "src/vk_totp.c"
         "src/vk_hid_keyboard.c"
@@ -15,6 +16,7 @@ idf_component_register(
         "src/vk_ble.c"
         "src/vk_ux.c"
         "src/vk_touch_pad.c"
+        "src/vk_gesture.c"
         "src/vk_cmd_handler.c"
     INCLUDE_DIRS
         "."

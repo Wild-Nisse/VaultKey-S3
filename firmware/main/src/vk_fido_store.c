@@ -1,6 +1,7 @@
 #include "vk_fido_store.h"
 #include "vk_bind.h"
 #include "vk_crypto.h"
+#include "vk_tries.h"
 #include "board_config.h"
 
 #include "cJSON.h"
@@ -29,11 +30,15 @@ const uint8_t VK_FIDO_AAGUID[VK_FIDO_AAGUID_LEN] = {
 #define VK_FIDO_PK_MAGIC        "VKPK"
 #define VK_FIDO_FORMAT_VER      1u
 #define VK_FIDO_PIN_KDF_ITERS   100000u
+#define VK_FIDO_PIN_KDF_MAX     (2u * VK_FIDO_PIN_KDF_ITERS)
 
 #define VK_NVS_NS               "vk_sec"
+/* The PIN keys are from older firmware. Now in vk_tries under the names below. */
 #define VK_NVS_KEY_PIN_RETRIES  "fido_pin_r"
 #define VK_NVS_KEY_PIN_MAX_R    "fido_max_r"
 #define VK_NVS_KEY_NONDISC_SC   "fido_sc"
+#define VK_TRIES_PIN            "pin"
+#define VK_TRIES_PIN_MAX        "pin_max"
 #define VK_FIDO_NONDISC_AAD     "VKFIDO-ND-v1"
 
 typedef struct __attribute__((packed)) {
@@ -202,21 +207,6 @@ static esp_err_t nvs_load_u8(const char *key, uint8_t def_val, uint8_t *out_val)
     }
     nvs_close(h);
     *out_val = val;
-    return err;
-}
-
-static esp_err_t nvs_save_u8(const char *key, uint8_t val)
-{
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(VK_NVS_NS, NVS_READWRITE, &h);
-    if (err != ESP_OK) {
-        return err;
-    }
-    err = nvs_set_u8(h, key, val);
-    if (err == ESP_OK) {
-        err = nvs_commit(h);
-    }
-    nvs_close(h);
     return err;
 }
 
@@ -611,6 +601,72 @@ static esp_err_t save_passkeys_locked(const vk_passkey_record_t *arr, size_t cou
     return err;
 }
 
+static void load_pin_tries_locked(void)
+{
+    /* Set by firmware that keeps authenticated counters: a missing one was removed on purpose */
+    const bool must_exist = s_meta_loaded && s_meta.has_pin_wrap && vk_bind_has_tries(pin_bind_kind_locked());
+
+    uint32_t val = 0;
+    if (vk_tries_load(VK_TRIES_PIN_MAX, &val) == ESP_OK) {
+        s_pin_max_retries = (uint8_t)val;
+    } else {
+        nvs_load_u8(VK_NVS_KEY_PIN_MAX_R, VK_FIDO_PIN_MAX_RETRIES, &s_pin_max_retries);
+    }
+    if (s_pin_max_retries < VK_FIDO_PIN_MIN_RETRIES || s_pin_max_retries > VK_FIDO_PIN_MAX_RETRIES) {
+        s_pin_max_retries = VK_FIDO_PIN_MAX_RETRIES;
+    }
+
+    if (vk_tries_load(VK_TRIES_PIN, &val) == ESP_OK) {
+        s_pin_retries = (val < s_pin_max_retries) ? (uint8_t)val : s_pin_max_retries;
+    } else if (must_exist) {
+        ESP_LOGW(TAG, "PIN try counter is missing; the PIN is blocked until the master password resets it");
+        s_pin_retries = 0;
+    } else {
+        nvs_load_u8(VK_NVS_KEY_PIN_RETRIES, s_pin_max_retries, &s_pin_retries);
+        if (s_pin_retries > s_pin_max_retries) {
+            s_pin_retries = s_pin_max_retries;
+        }
+    }
+}
+
+/* Moves passkeys that nothing can open out of the way, instead of deleting them */
+static void set_passkeys_aside_locked(void)
+{
+    ESP_LOGE(TAG, "Nothing can open the passkeys on this device; setting them aside");
+    unlink(VK_FIDO_META_PATH ".old");
+    unlink(VK_FIDO_PASSKEYS_PATH ".old");
+    rename(VK_FIDO_META_PATH, VK_FIDO_META_PATH ".old");
+    rename(VK_FIDO_PASSKEYS_PATH, VK_FIDO_PASSKEYS_PATH ".old");
+    vk_crypto_zeroize(s_fido_key, sizeof(s_fido_key));
+    memset(&s_meta, 0, sizeof(s_meta));
+    s_meta_loaded = false;
+    s_fido_key_unlocked = false;
+    s_unlocked_by_pin = false;
+    s_passkey_count = 0;
+}
+
+/* The vault key no longer opens the passkeys. With a PIN, using it links them to the vault again. */
+static esp_err_t drop_vek_slot_locked(void)
+{
+    if (!s_meta_loaded || !s_meta.has_vek_wrap) {
+        return ESP_OK;
+    }
+    if (!s_meta.has_pin_wrap) {
+        set_passkeys_aside_locked();
+        return ESP_OK;
+    }
+    s_meta.has_vek_wrap = 0;
+    return save_meta_locked();
+}
+
+esp_err_t vk_fido_store_unlink_vault(void)
+{
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    esp_err_t err = drop_vek_slot_locked();
+    xSemaphoreGive(s_mutex);
+    return err;
+}
+
 esp_err_t vk_fido_store_init(void)
 {
     s_boot_time_us = esp_timer_get_time();
@@ -627,16 +683,9 @@ esp_err_t vk_fido_store_init(void)
     }
 
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    nvs_load_u8(VK_NVS_KEY_PIN_MAX_R, VK_FIDO_PIN_MAX_RETRIES, &s_pin_max_retries);
-    if (s_pin_max_retries < VK_FIDO_PIN_MIN_RETRIES || s_pin_max_retries > VK_FIDO_PIN_MAX_RETRIES) {
-        s_pin_max_retries = VK_FIDO_PIN_MAX_RETRIES;
-    }
-    nvs_load_u8(VK_NVS_KEY_PIN_RETRIES, s_pin_max_retries, &s_pin_retries);
-    if (s_pin_retries > s_pin_max_retries) {
-        s_pin_retries = s_pin_max_retries;
-    }
-    nvs_load_u32(VK_NVS_KEY_NONDISC_SC, 0, &s_nondisc_sc);
     load_meta_locked();
+    load_pin_tries_locked();
+    nvs_load_u32(VK_NVS_KEY_NONDISC_SC, 0, &s_nondisc_sc);
     xSemaphoreGive(s_mutex);
 
     ESP_LOGI(TAG, "FIDO2 store initialized (meta=%d, pin_set=%d, retries=%u/%u)",
@@ -666,8 +715,17 @@ void vk_fido_store_on_vault_unlocked(const uint8_t vek[VK_VEK_LEN])
     if (!s_meta_loaded) {
         load_meta_locked();
     }
+    if (s_meta_loaded && s_meta.has_vek_wrap) {
+        uint8_t probe[VK_FIDO_KEY_LEN];
+        if (unwrap_fido_with_vek_locked(vek, probe) != ESP_OK) {
+            drop_vek_slot_locked();
+        }
+        vk_crypto_zeroize(probe, sizeof(probe));
+    }
 
-    if (!s_meta_loaded) {
+    if (!s_meta_loaded && file_exists(VK_FIDO_META_PATH)) {
+        ESP_LOGE(TAG, "Passkey metadata cannot be read; leaving it alone");
+    } else if (!s_meta_loaded) {
         /* First-time FIDO_KEY creation wrapped by VEK */
         vk_crypto_random(s_fido_key, sizeof(s_fido_key));
         memset(&s_meta, 0, sizeof(s_meta));
@@ -747,12 +805,12 @@ esp_err_t vk_fido_store_set_pin_max_retries(uint8_t max_retries)
         return ESP_ERR_INVALID_ARG;
     }
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    esp_err_t err = nvs_save_u8(VK_NVS_KEY_PIN_MAX_R, max_retries);
+    esp_err_t err = vk_tries_save(VK_TRIES_PIN_MAX, max_retries);
     if (err == ESP_OK) {
         s_pin_max_retries = max_retries;
         if (s_pin_retries > max_retries) {
             s_pin_retries = max_retries;
-            err = nvs_save_u8(VK_NVS_KEY_PIN_RETRIES, s_pin_retries);
+            err = vk_tries_save(VK_TRIES_PIN, s_pin_retries);
         }
     }
     xSemaphoreGive(s_mutex);
@@ -822,7 +880,7 @@ esp_err_t vk_fido_store_set_pin_ex(const uint8_t pin_hash16[16], const uint8_t *
     if (err == ESP_OK) {
         s_unlocked_by_pin = true;
         s_pin_retries = s_pin_max_retries;
-        nvs_save_u8(VK_NVS_KEY_PIN_RETRIES, s_pin_retries);
+        vk_tries_save(VK_TRIES_PIN, s_pin_retries);
         if (!file_exists(VK_FIDO_PASSKEYS_PATH)) {
             save_passkeys_locked(NULL, 0, 1);
         }
@@ -856,7 +914,11 @@ esp_err_t vk_fido_store_verify_pin_and_unlock_ex(const uint8_t pin_hash16[16], c
     /* Persist decremented retry counter BEFORE checking PIN (brute-force power-cut safety) */
     uint8_t next_retries = (uint8_t)(s_pin_retries - 1);
     s_pin_retries = next_retries;
-    nvs_save_u8(VK_NVS_KEY_PIN_RETRIES, s_pin_retries);
+    if (vk_tries_save(VK_TRIES_PIN, s_pin_retries) != ESP_OK) {
+        s_pin_retries++;
+        xSemaphoreGive(s_mutex);
+        return ESP_FAIL; /* A try that cannot be counted is not allowed */
+    }
 
     uint8_t candidate[VK_FIDO_KEY_LEN];
     esp_err_t err = unwrap_fido_with_pin_locked(pin_hash16, candidate, progress_cb, progress_ctx);
@@ -871,9 +933,9 @@ esp_err_t vk_fido_store_verify_pin_and_unlock_ex(const uint8_t pin_hash16[16], c
     s_fido_key_unlocked = true;
     s_unlocked_by_pin = true;
     s_pin_retries = s_pin_max_retries;
-    nvs_save_u8(VK_NVS_KEY_PIN_RETRIES, s_pin_retries);
+    vk_tries_save(VK_TRIES_PIN, s_pin_retries);
 
-    if (pin_bind_kind_locked() < VK_BIND_CURRENT) {
+    if (vk_bind_is_outdated(pin_bind_kind_locked())) {
         /* On failure go back to the slot on flash, which still works */
         if (wrap_fido_with_pin_locked(pin_hash16, progress_cb, progress_ctx) != ESP_OK ||
             save_meta_locked() != ESP_OK) {
@@ -922,7 +984,11 @@ esp_err_t vk_fido_store_change_pin_ex(const uint8_t old_pin_hash16[16], const ui
 
     uint8_t next_retries = (uint8_t)(s_pin_retries - 1);
     s_pin_retries = next_retries;
-    nvs_save_u8(VK_NVS_KEY_PIN_RETRIES, s_pin_retries);
+    if (vk_tries_save(VK_TRIES_PIN, s_pin_retries) != ESP_OK) {
+        s_pin_retries++;
+        xSemaphoreGive(s_mutex);
+        return ESP_FAIL; /* A try that cannot be counted is not allowed */
+    }
 
     uint8_t candidate[VK_FIDO_KEY_LEN];
     esp_err_t err = unwrap_fido_with_pin_locked(old_pin_hash16, candidate, progress_cb, progress_ctx);
@@ -945,7 +1011,7 @@ esp_err_t vk_fido_store_change_pin_ex(const uint8_t old_pin_hash16[16], const ui
     }
     if (err == ESP_OK) {
         s_pin_retries = s_pin_max_retries;
-        nvs_save_u8(VK_NVS_KEY_PIN_RETRIES, s_pin_retries);
+        vk_tries_save(VK_TRIES_PIN, s_pin_retries);
         reset_idle_timer_locked();
     }
     xSemaphoreGive(s_mutex);
@@ -992,7 +1058,7 @@ esp_err_t vk_fido_store_recover_pin_with_vek(const uint8_t new_pin_hash16[16], c
     if (err == ESP_OK) {
         /* Non-destructive recovery: passkeys.bin is preserved intact; retry counter resets to max */
         s_pin_retries = s_pin_max_retries;
-        nvs_save_u8(VK_NVS_KEY_PIN_RETRIES, s_pin_retries);
+        vk_tries_save(VK_TRIES_PIN, s_pin_retries);
         if (!file_exists(VK_FIDO_PASSKEYS_PATH)) {
             save_passkeys_locked(NULL, 0, 1);
         } else {
@@ -1251,10 +1317,10 @@ esp_err_t vk_fido_store_bump_sign_count(uint32_t id, bool is_discoverable, uint3
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     if (id == 0u) {
         s_nondisc_sc++;
-        nvs_save_u32(VK_NVS_KEY_NONDISC_SC, s_nondisc_sc);
-        if (out_new_count) *out_new_count = s_nondisc_sc;
+        esp_err_t nerr = nvs_save_u32(VK_NVS_KEY_NONDISC_SC, s_nondisc_sc);
+        if (nerr == ESP_OK && out_new_count) *out_new_count = s_nondisc_sc;
         xSemaphoreGive(s_mutex);
-        return ESP_OK;
+        return nerr;
     }
     if (!s_fido_key_unlocked) {
         xSemaphoreGive(s_mutex);
@@ -1429,7 +1495,7 @@ esp_err_t vk_fido_store_reset(void)
     s_passkey_count = 0;
     s_pin_retries = s_pin_max_retries;
     s_nondisc_sc = 0;
-    nvs_save_u8(VK_NVS_KEY_PIN_RETRIES, s_pin_retries);
+    vk_tries_save(VK_TRIES_PIN, s_pin_retries);
     nvs_save_u32(VK_NVS_KEY_NONDISC_SC, 0);
     if (s_fido_idle_timer) {
         esp_timer_stop(s_fido_idle_timer);
@@ -1451,39 +1517,79 @@ static void strip_pin_slot(vk_fido_meta_file_t *meta)
     memset(meta->pin_tag, 0, sizeof(meta->pin_tag));
 }
 
-esp_err_t vk_fido_store_read_backup_blobs(bool drop_pin, uint8_t **out_meta, size_t *out_meta_len,
+/* True if the vault key opens both the metadata and the passkeys that go into a backup */
+static bool vek_opens_backup(const uint8_t vek[VK_VEK_LEN], const vk_fido_meta_file_t *meta,
+                             const uint8_t *pk, size_t pk_len)
+{
+    static const uint8_t aad[8] = {'V', 'K', 'F', 'M', '-', 'V', 'E', 'K'};
+    uint8_t key[VK_FIDO_KEY_LEN];
+    bool ok = vk_crypto_gcm_decrypt(vek, meta->vek_nonce, aad, sizeof(aad), meta->vek_wrapped_key,
+                                    VK_FIDO_KEY_LEN, meta->vek_tag, key) == ESP_OK;
+    if (ok && pk) {
+        vk_passkeys_prefix_t pfx;
+        ok = pk_len >= sizeof(pfx) + VK_GCM_TAG_LEN;
+        if (ok) {
+            memcpy(&pfx, pk, sizeof(pfx));
+            ok = pfx.cipher_len == pk_len - sizeof(pfx) - VK_GCM_TAG_LEN;
+        }
+        uint8_t *plain = ok ? vk_alloc_staging(pfx.cipher_len + 1) : NULL;
+        ok = plain != NULL;
+        if (ok) {
+            const uint8_t *cipher = pk + sizeof(pfx);
+            ok = vk_crypto_gcm_decrypt(key, pfx.nonce, pk, 12, cipher, pfx.cipher_len,
+                                       cipher + pfx.cipher_len, plain) == ESP_OK;
+            vk_crypto_zeroize(plain, pfx.cipher_len + 1);
+            free(plain);
+        }
+    }
+    vk_crypto_zeroize(key, sizeof(key));
+    return ok;
+}
+
+esp_err_t vk_fido_store_read_backup_blobs(const uint8_t vek[VK_VEK_LEN], bool drop_pin,
+                                          uint8_t **out_meta, size_t *out_meta_len,
                                           uint8_t **out_pk, size_t *out_pk_len)
 {
     *out_meta = NULL;
     *out_meta_len = 0;
     *out_pk = NULL;
     *out_pk_len = 0;
+    esp_err_t err = ESP_OK;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     if (file_exists(VK_FIDO_META_PATH)) {
-        read_file_all(VK_FIDO_META_PATH, out_meta, out_meta_len);
+        err = read_file_all(VK_FIDO_META_PATH, out_meta, out_meta_len);
     }
-    if (drop_pin && *out_meta) {
-        vk_fido_meta_file_t meta;
-        bool ok = *out_meta_len == sizeof(meta);
-        if (ok) {
-            memcpy(&meta, *out_meta, sizeof(meta));
-            ok = meta.has_vek_wrap != 0;
-        }
-        if (!ok) {
-            free(*out_meta);
-            *out_meta = NULL;
-            *out_meta_len = 0;
-            xSemaphoreGive(s_mutex);
-            return ESP_ERR_INVALID_STATE;
-        }
-        strip_pin_slot(&meta);
-        memcpy(*out_meta, &meta, sizeof(meta));
-    }
-    if (file_exists(VK_FIDO_PASSKEYS_PATH)) {
-        read_file_all(VK_FIDO_PASSKEYS_PATH, out_pk, out_pk_len);
+    if (err == ESP_OK && file_exists(VK_FIDO_PASSKEYS_PATH)) {
+        err = read_file_all(VK_FIDO_PASSKEYS_PATH, out_pk, out_pk_len);
     }
     xSemaphoreGive(s_mutex);
-    return ESP_OK;
+
+    /* Never hand out a backup with passkeys that it cannot open */
+    if (err == ESP_OK && *out_meta) {
+        vk_fido_meta_file_t meta;
+        if (*out_meta_len != sizeof(meta)) {
+            err = ESP_ERR_INVALID_STATE;
+        } else {
+            memcpy(&meta, *out_meta, sizeof(meta));
+            if (meta.has_vek_wrap ? !vek_opens_backup(vek, &meta, *out_pk, *out_pk_len) : drop_pin) {
+                err = ESP_ERR_INVALID_STATE;
+            } else if (drop_pin) {
+                strip_pin_slot(&meta);
+                memcpy(*out_meta, &meta, sizeof(meta));
+            }
+        }
+    } else if (err == ESP_OK && *out_pk) {
+        err = ESP_ERR_INVALID_STATE;
+    }
+    if (err != ESP_OK) {
+        free(*out_meta);
+        free(*out_pk);
+        *out_meta = NULL;
+        *out_meta_len = 0;
+        *out_pk = NULL;
+        *out_pk_len = 0;
+    }
+    return err;
 }
 
 /*
@@ -1499,6 +1605,9 @@ bool vk_fido_store_backup_valid(const uint8_t *meta, size_t meta_len, const uint
     memcpy(&m, meta, sizeof(m));
     if (memcmp(m.magic, VK_FIDO_META_MAGIC, 4) != 0 || m.version != VK_FIDO_FORMAT_VER) {
         return false;
+    }
+    if (m.pin_kdf_iters > VK_FIDO_PIN_KDF_MAX) {
+        return false; /* Would freeze the device */
     }
     return !pk || pk_len == 0 || (pk_len >= sizeof(vk_passkeys_prefix_t) + VK_GCM_TAG_LEN &&
                                   memcmp(pk, VK_FIDO_PK_MAGIC, 4) == 0);
@@ -1524,8 +1633,9 @@ esp_err_t vk_fido_store_restore_backup_blobs(const uint8_t *meta, size_t meta_le
         return ESP_FAIL;
     }
     load_meta_locked();
-    if (pk && pk_len > 0 &&
-        write_file_atomic(VK_FIDO_PASSKEYS_TMP_PATH, VK_FIDO_PASSKEYS_PATH, pk, pk_len) != ESP_OK) {
+    if (!pk || pk_len == 0) {
+        unlink(VK_FIDO_PASSKEYS_PATH); /* The old ones do not open with the new key */
+    } else if (write_file_atomic(VK_FIDO_PASSKEYS_TMP_PATH, VK_FIDO_PASSKEYS_PATH, pk, pk_len) != ESP_OK) {
         xSemaphoreGive(s_mutex);
         return ESP_FAIL;
     }
@@ -1534,7 +1644,7 @@ esp_err_t vk_fido_store_restore_backup_blobs(const uint8_t *meta, size_t meta_le
     s_unlocked_by_pin = false;
     s_passkey_count = 0;
     s_pin_retries = s_pin_max_retries;
-    nvs_save_u8(VK_NVS_KEY_PIN_RETRIES, s_pin_retries);
+    vk_tries_save(VK_TRIES_PIN, s_pin_retries);
     xSemaphoreGive(s_mutex);
     return ESP_OK;
 }

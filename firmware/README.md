@@ -39,7 +39,8 @@ Add it after the board file, for example `-D SDKCONFIG_DEFAULTS="sdkconfig.defau
 - **The eFuse key alone does not stop someone who has the device.** They can load their own firmware and use the key to test passwords. That needs Secure Boot as well.
 - **Start with a fresh vault after moving to the eFuse key.** Erase the `vault` and `nvs` partitions first: flash can still hold old copies that open with the password alone. Changing the password or PIN does not help against those copies.
 - **Erasing `nvs` makes a software-bound vault unreadable.** Only a backup brings it back.
-- Try counters live in flash. Someone who can rewrite the flash chip directly can put them back, so use a long master password and PIN.
+- Try counters live in flash with a MAC, so they cannot be forged or reset over USB. Someone who can read and write the flash chip directly can still put back an older copy, so use a long master password and PIN.
+- **Bluetooth only accepts a paired phone.** To pair, tap the touch pad or `BOOT` three times, hold it for about 3 seconds until the LED flickers, let go, and connect from the app within a minute. The new phone replaces the old one. If a phone was paired before and no longer connects, remove the device in its Bluetooth settings and pair again.
 
 ## Security & USB Composite Summary
 - **Session Tunnel:** Constant-time RFC 7748 `X25519` + `HKDF-SHA256` (`"VaultKey-Session-v1"`) + `AES-256-GCM` with monotonic directional nonces (`direction_prefix (4B LE) || msg_counter (8B LE)`).
@@ -52,6 +53,7 @@ Add it after the board file, for example `-D SDKCONFIG_DEFAULTS="sdkconfig.defau
 
 - The firmware never burns eFuses itself. `tools/secure-boot/burn.sh` does it step by step and expects the vault secret in key slot 0.
 - **Burn the vault secret first.** Secure Boot locks `RD_DIS`, so no key can be read-protected afterwards.
+- **Older signed firmware stays installable.** New vaults use a binding that older versions cannot use, so going back does not help to guess the password or PIN. Flash can still hold an older copy of the vault header: after updating from a version without this, erase the `vault` partition and restore a backup.
 - **Losing the signing key ends all updates**, and signing a weaker build lets anyone with the device install it.
 - Flash writes still work after the switch to secure download mode; reading flash over USB, running code from RAM and changing eFuses with `espefuse` do not.
 - In secure download mode, update with `esptool --chip esp32s3 --no-stub write-flash --flash-mode keep --flash-freq keep --flash-size 8MB 0x10000 <signed app>`, using your board's flash size. With `--flash-size keep` the chip refuses to write.

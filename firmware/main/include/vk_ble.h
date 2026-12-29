@@ -16,6 +16,9 @@ esp_err_t vk_ble_init(vk_ble_rx_cb_t rx_cb, vk_ble_conn_cb_t conn_cb);
 esp_err_t vk_ble_send(const uint8_t *data, size_t len);
 bool vk_ble_is_connected(void);
 
+/* With VAULTKEY_BLE_PAIRING: lets the first phone that pairs replace the current one, for a minute */
+void vk_ble_start_pairing(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,6 +1,7 @@
 #include "vk_ux.h"
 #include "vk_protocol.h"
 #include "vk_touch_pad.h"
+#include "vk_gesture.h"
 #include "board_config.h"
 
 #include "driver/gpio.h"
@@ -13,6 +14,8 @@
 #ifdef CONFIG_VAULTKEY_LED_TYPE_WS2812
 #include "led_strip.h"
 #endif
+
+#include <stdatomic.h>
 
 static const char *TAG = "vk_ux";
 
@@ -32,6 +35,9 @@ static volatile uint32_t s_touch_request = 0; /* Changes for every new request *
 static volatile int64_t s_wink_until_us = 0;
 static EventGroupHandle_t s_touch_eg = NULL;
 static vk_ux_long_press_cb_t s_long_press_cb = NULL;
+static vk_ux_pairing_cb_t s_pairing_cb = NULL;
+static volatile bool s_pairing = false;
+static atomic_flag s_touch_busy = ATOMIC_FLAG_INIT;
 
 #ifdef CONFIG_VAULTKEY_LED_TYPE_WS2812
 static led_strip_handle_t s_strip = NULL;
@@ -66,6 +72,9 @@ static void vk_ux_task(void *arg)
     uint32_t pressed_ms = 0;
     bool was_pressed = false;
     bool long_fired = false;
+    bool let_go = false;
+    vk_gesture_t gesture;
+    vk_gesture_reset(&gesture);
 #ifdef CONFIG_VAULTKEY_TOUCH_PAD
     uint32_t pad_released_ms = 0;
     uint32_t pad_touched_ms = 0;
@@ -102,10 +111,12 @@ static void vk_ux_task(void *arg)
             long_fired = false;
         }
 
+        bool contact = is_pressed;
 #ifdef CONFIG_VAULTKEY_TOUCH_PAD
         /* Touch pad: after a request arrives the pad must first read untouched, then be
          * held. A resting finger or a stuck pad therefore never approves anything. */
         bool pad_touched = vk_touch_pad_is_touched();
+        contact = contact || pad_touched;
         if (!s_touch_pending || pad_request != s_touch_request) {
             pad_request = s_touch_request;
             pad_released_ms = 0;
@@ -124,11 +135,29 @@ static void vk_ux_task(void *arg)
         }
 #endif
 
+        if (s_pairing_cb) {
+            if (s_touch_pending) {
+                vk_gesture_reset(&gesture);
+                let_go = false;
+            } else {
+                vk_gesture_result_t res = vk_gesture_step(&gesture, contact, POLL_INTERVAL_MS);
+                let_go = (res == VK_GESTURE_LET_GO);
+                if (res == VK_GESTURE_DONE) {
+                    s_pairing_cb();
+                }
+            }
+        }
+
         /* 2. Update Status LED per PROTOCOL.md Section 5 */
         int64_t now_us = esp_timer_get_time();
         vk_led_state_t st = (now_us < s_wink_until_us && !s_touch_pending)
                             ? VK_LED_STATE_WINK
                             : s_led_state;
+        if (let_go) {
+            st = VK_LED_STATE_LET_GO;
+        } else if (s_pairing && !s_touch_pending) {
+            st = VK_LED_STATE_PAIRING;
+        }
 #ifdef CONFIG_VAULTKEY_LED_TYPE_WS2812
         switch (st) {
         case VK_LED_STATE_LOCKED:
@@ -166,6 +195,16 @@ static void vk_ux_task(void *arg)
                 led_hw_set_rgb(0, 0, 0);
             }
             break;
+        case VK_LED_STATE_LET_GO:
+            led_hw_set_rgb(255, 255, 255);
+            break;
+        case VK_LED_STATE_PAIRING:
+            if ((tick_ms % 600u) < 300u) {
+                led_hw_set_rgb(0, 0, 255);
+            } else {
+                led_hw_set_rgb(255, 255, 255);
+            }
+            break;
         }
 #else
         switch (st) {
@@ -186,6 +225,12 @@ static void vk_ux_task(void *arg)
             break;
         case VK_LED_STATE_WINK:
             led_hw_set_gpio((tick_ms % 100u) < 50u);
+            break;
+        case VK_LED_STATE_LET_GO:
+            led_hw_set_gpio((tick_ms % 80u) < 40u);
+            break;
+        case VK_LED_STATE_PAIRING:
+            led_hw_set_gpio((tick_ms % 600u) < 300u);
             break;
         }
 #endif
@@ -244,7 +289,7 @@ esp_err_t vk_ux_init(vk_ux_long_press_cb_t on_long_press_lock)
     }
 #endif
 
-    BaseType_t ok = xTaskCreate(vk_ux_task, "vk_ux", 3072, NULL, 4, NULL);
+    BaseType_t ok = xTaskCreate(vk_ux_task, "vk_ux", 4096, NULL, 4, NULL);
     return (ok == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
@@ -271,6 +316,16 @@ void vk_ux_wink(void)
     s_wink_until_us = esp_timer_get_time() + WINK_DURATION_US;
 }
 
+void vk_ux_set_pairing_cb(vk_ux_pairing_cb_t cb)
+{
+    s_pairing_cb = cb;
+}
+
+void vk_ux_set_pairing(bool active)
+{
+    s_pairing = active;
+}
+
 bool vk_ux_wait_for_touch(uint32_t timeout_ms)
 {
     return vk_ux_wait_for_touch_cancellable(timeout_ms, false, NULL, NULL, NULL);
@@ -282,6 +337,10 @@ bool vk_ux_wait_for_touch_cancellable(uint32_t timeout_ms,
                                       vk_ux_keepalive_cb_t keepalive_cb,
                                       void *keepalive_ctx)
 {
+    if (atomic_flag_test_and_set(&s_touch_busy)) {
+        ESP_LOGW(TAG, "Refused: another request is waiting for a touch");
+        return false;
+    }
     xEventGroupClearBits(s_touch_eg, TOUCH_EVT_BIT);
     s_touch_fido_style = fido_cyan_led;
 #ifdef CONFIG_VAULTKEY_TOUCH_PAD
@@ -323,5 +382,6 @@ bool vk_ux_wait_for_touch_cancellable(uint32_t timeout_ms,
 
     s_touch_pending = false;
     s_touch_fido_style = false;
+    atomic_flag_clear(&s_touch_busy);
     return touched;
 }

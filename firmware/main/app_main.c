@@ -63,6 +63,9 @@ void app_main(void)
     ESP_ERROR_CHECK(vk_ctaphid_init());
     ESP_ERROR_CHECK(vk_usb_init(on_usb_rx, on_usb_conn));
     ESP_ERROR_CHECK(vk_ble_init(on_ble_rx, on_ble_conn));
+#ifdef CONFIG_VAULTKEY_BLE_PAIRING
+    vk_ux_set_pairing_cb(vk_ble_start_pairing);
+#endif
 
     ESP_LOGI(TAG, "VaultKey-S3 v%u.%u.%u firmware ready (HID Kbd + Vendor Bulk + FIDO2 CTAP2, lock_state=%d)",
              (unsigned)VK_FW_VER_MAJOR, (unsigned)VK_FW_VER_MINOR, (unsigned)VK_FW_VER_PATCH,

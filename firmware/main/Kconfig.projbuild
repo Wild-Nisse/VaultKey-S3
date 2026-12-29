@@ -95,6 +95,18 @@ menu "VaultKey-S3 Board & Security Configuration"
         help
             Prefix used for BLE GAP/advertising name (e.g. VaultKey-XXXX).
 
+    config VAULTKEY_BLE_PAIRING
+        bool "Only accept a paired phone over Bluetooth"
+        depends on BT_NIMBLE_ENABLED
+        select BT_NIMBLE_NVS_PERSIST
+        default n
+        help
+            Refuses every phone except the paired one before reading any command. To pair, tap
+            BOOT or the touch pad three times, hold it for 3 seconds until the LED changes, and
+            let go. For the next 60 seconds the first phone that pairs replaces the previous one.
+            Until a phone is paired, the device is not visible over Bluetooth.
+            Set BT_NIMBLE_SM_LEGACY=n as well, to refuse the weaker pairing method.
+
     choice VAULTKEY_BINDING
         prompt "Tie the vault to this device"
         default VAULTKEY_BINDING_NONE
