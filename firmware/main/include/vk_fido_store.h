@@ -126,6 +126,8 @@ esp_err_t vk_fido_store_read_backup_blobs(bool drop_pin, uint8_t **out_meta, siz
 bool vk_fido_store_backup_valid(const uint8_t *meta, size_t meta_len, const uint8_t *pk, size_t pk_len);
 esp_err_t vk_fido_store_restore_backup_blobs(const uint8_t *meta, size_t meta_len,
                                              const uint8_t *pk, size_t pk_len);
+/* Call when the time is known and the vault is unlocked. Does nothing unless a restore is waiting. */
+void vk_fido_store_raise_restored_counters(int64_t unix_time);
 
 #ifdef __cplusplus
 }
