@@ -1,0 +1,14 @@
+# Secure Boot V2 (RSA-3072), applied on top of the board config, sdkconfig.secure and the eFuse binding.
+# The firmware never burns eFuses itself: the bootloader refuses to start until Secure Boot has been
+# enabled with espefuse. Binaries are built unsigned; sign the bootloader and the app with espsecure.
+CONFIG_SECURE_BOOT=y
+CONFIG_SECURE_BOOT_V2_ENABLED=y
+CONFIG_SECURE_BOOT_INSECURE=y
+CONFIG_SECURE_BOOT_REQUIRE_ALREADY_ENABLED=y
+# CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES is not set
+
+# Switching to secure download mode is the last manual step, because it ends the use of espefuse
+CONFIG_SECURE_INSECURE_ALLOW_DL_MODE=y
+
+# Without log messages the signed bootloader fits below the partition table at 0x8000
+CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y

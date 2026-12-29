@@ -45,3 +45,12 @@ Add it after the board file, for example `-D SDKCONFIG_DEFAULTS="sdkconfig.defau
 - **Session Tunnel:** Constant-time RFC 7748 `X25519` + `HKDF-SHA256` (`"VaultKey-Session-v1"`) + `AES-256-GCM` with monotonic directional nonces (`direction_prefix (4B LE) || msg_counter (8B LE)`).
 - **Vault at Rest:** Hardware-midstate `PBKDF2-HMAC-SHA256` (100,000 iterations) wraps a random 256-bit `VEK` in internal SRAM (zeroized on lock, timeout, disconnect, or 3 s `BOOT` hold). Up to 256 encrypted logins and 64 discoverable Passkeys.
 - **USB Composite Endpoints:** `EP0` (Control) + `EP1 IN` (Boot HID Keyboard) + `EP2 IN/OUT` (Vendor Bulk `0xFF/0x56/0x01`) + `EP3 IN/OUT` (FIDO2 CTAPHID `0xF1D0`, 64-byte Interrupt).
+
+### Secure Boot (optional, permanent)
+
+`sdkconfig.secureboot` makes the chip start only firmware signed with your own RSA-3072 key. Add it last, together with `CONFIG_VAULTKEY_BINDING_EFUSE=y`. The build is unsigned: sign `bootloader.bin` and `vaultkey_s3.bin` with `espsecure sign-data --version 2`.
+
+- The firmware never burns eFuses itself. `tools/secure-boot/burn.sh` does it step by step and expects the vault secret in key slot 0.
+- **Burn the vault secret first.** Secure Boot locks `RD_DIS`, so no key can be read-protected afterwards.
+- **Losing the signing key ends all updates**, and signing a weaker build lets anyone with the device install it.
+- Flash writes still work after the switch to secure download mode; reading flash over USB, running code from RAM and changing eFuses with `espefuse` do not.

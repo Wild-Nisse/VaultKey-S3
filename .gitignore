@@ -39,3 +39,6 @@ Thumbs.db
 Desktop.ini
 .vscode/
 *.iml
+
+# Secure Boot signing keys
+*.pem
